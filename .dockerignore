@@ -1,0 +1,10 @@
+.venv
+.git
+.github
+tests
+out
+*.pem
+*.env
+*.parquet
+__pycache__
+.pytest_cache

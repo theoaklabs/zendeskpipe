@@ -1,0 +1,206 @@
+"""Monthly-partitioned S3 / Cloudflare R2 / MinIO Parquet destination."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import tempfile
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+import pyarrow as pa
+import pyarrow.fs as pafs
+import pyarrow.parquet as pq
+
+from zendeskpipe.destinations.base import (
+    align_row_value,
+    dedupe_rows,
+    merge_ticket_row,
+    partition_key_for_row,
+    rows_to_typed_table,
+    unify_arrow_schemas,
+)
+from zendeskpipe.state import SyncState
+from zendeskpipe.transform import PARTITIONED_TABLES, TABLE_PRIMARY_KEYS
+
+STATE_FILENAME = "_zendeskpipe_state.json"
+
+
+def parse_s3_uri(s3_uri: str) -> tuple[str, str]:
+    parsed = urlparse(s3_uri)
+    if parsed.scheme != "s3" or not parsed.netloc:
+        raise ValueError(f"Invalid S3 URI '{s3_uri}'. Expected s3://<bucket>/<prefix>.")
+    return parsed.netloc, parsed.path.strip("/")
+
+
+class S3ParquetDestination:
+    """S3-compatible destination (AWS S3, Cloudflare R2, MinIO) compacting modified months only."""
+
+    def __init__(
+        self,
+        s3_uri: str,
+        *,
+        endpoint_url: str | None = None,
+        region: str | None = None,
+        partition_by_month: bool = True,
+        filesystem: Any | None = None,
+    ) -> None:
+        self.bucket, self.prefix = parse_s3_uri(s3_uri)
+        self.partition_by_month = partition_by_month
+        if filesystem is not None:
+            self.fs = filesystem
+        else:
+            kwargs: dict[str, Any] = {}
+            if region:
+                kwargs["region"] = region
+            if endpoint_url:
+                kwargs["endpoint_override"] = endpoint_url
+                kwargs["force_virtual_addressing"] = False
+            self.fs = pafs.S3FileSystem(**kwargs)
+
+        self._stage_root = Path(tempfile.mkdtemp(prefix=".zp_s3_stage_"))
+        self._dirty: dict[str, dict[str, list[Path]]] = {}
+        self._schemas: dict[str, pa.Schema] = {}
+        self._chunk_seq = 0
+
+    def _object_path(self, rel_path: str) -> str:
+        rel = rel_path.lstrip("/")
+        if self.prefix:
+            return f"{self.bucket}/{self.prefix}/{rel}"
+        return f"{self.bucket}/{rel}"
+
+    def _state_path(self) -> str:
+        return self._object_path(STATE_FILENAME)
+
+    def _read_existing_parquet(self, obj_path: str) -> pa.Table | None:
+        try:
+            info = self.fs.get_file_info(obj_path)
+            if info.type != pafs.FileType.File:
+                return None
+            with self.fs.open_input_file(obj_path) as fh:
+                return pq.read_table(fh)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return None
+
+    def load_state(self) -> SyncState:
+        path = self._state_path()
+        try:
+            info = self.fs.get_file_info(path)
+            if info.type != pafs.FileType.File:
+                return SyncState()
+            with self.fs.open_input_stream(path) as fh:
+                return SyncState.from_dict(json.loads(fh.read().decode("utf-8")))
+        except (FileNotFoundError, OSError, json.JSONDecodeError):
+            return SyncState()
+
+    def save_state(self, state: SyncState) -> None:
+        data = json.dumps(state.to_dict(), indent=2, sort_keys=True).encode("utf-8")
+        with self.fs.open_output_stream(self._state_path()) as fh:
+            fh.write(data)
+
+    def write_chunk(self, table_name: str, rows: list[dict[str, Any]], schema: pa.Schema) -> None:
+        if not rows:
+            return
+        deduped = dedupe_rows(table_name, rows)
+        if not deduped:
+            return
+
+        if table_name in self._schemas:
+            self._schemas[table_name] = unify_arrow_schemas(self._schemas[table_name], schema)
+        else:
+            self._schemas[table_name] = schema
+
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        if self.partition_by_month and table_name in PARTITIONED_TABLES:
+            for r in deduped:
+                pkey = partition_key_for_row(table_name, r)
+                grouped.setdefault(pkey, []).append(r)
+        else:
+            grouped[""] = deduped
+
+        table_dirty = self._dirty.setdefault(table_name, {})
+        for pkey, part_rows in grouped.items():
+            self._chunk_seq += 1
+            safe_part = pkey.replace("/", "_") if pkey else "all"
+            stage_file = self._stage_root / f"{table_name}_{safe_part}_{self._chunk_seq:06d}.parquet"
+            pq.write_table(rows_to_typed_table(part_rows, schema), stage_file, compression="snappy")
+            table_dirty.setdefault(pkey, []).append(stage_file)
+
+    def flush_stream(self, table_name: str) -> None:
+        table_dirty = self._dirty.pop(table_name, None)
+        if not table_dirty:
+            return
+        pk = TABLE_PRIMARY_KEYS[table_name]
+        base_schema = self._schemas.get(table_name)
+
+        for pkey, stage_files in sorted(table_dirty.items()):
+            rel = f"{table_name}/{pkey}/part-00000.parquet" if pkey else f"{table_name}/part-00000.parquet"
+            obj_path = self._object_path(rel)
+            unified = base_schema
+            merged_by_pk: dict[Any, dict[str, Any]] = {}
+
+            existing_tbl = self._read_existing_parquet(obj_path)
+            if existing_tbl is not None:
+                unified = (
+                    unify_arrow_schemas(existing_tbl.schema, unified)
+                    if unified is not None
+                    else existing_tbl.schema
+                )
+                for row in existing_tbl.to_pylist():
+                    k = row.get(pk)
+                    if k is not None:
+                        merged_by_pk[k] = row
+
+            for sf in stage_files:
+                chunk_tbl = pq.read_table(sf)
+                unified = (
+                    unify_arrow_schemas(unified, chunk_tbl.schema)
+                    if unified is not None
+                    else chunk_tbl.schema
+                )
+                for row in chunk_tbl.to_pylist():
+                    k = row.get(pk)
+                    if k is None:
+                        continue
+                    prev = merged_by_pk.get(k)
+                    if prev is not None and table_name == "tickets":
+                        merged_by_pk[k] = merge_ticket_row(prev, row)
+                    else:
+                        merged_by_pk[k] = row
+                try:
+                    sf.unlink()
+                except OSError:
+                    pass
+
+            if not merged_by_pk or unified is None:
+                continue
+
+            ordered_rows = [
+                {f.name: align_row_value(row.get(f.name), f.type) for f in unified}
+                for _, row in sorted(merged_by_pk.items(), key=lambda kv: str(kv[0]))
+            ]
+            final_tbl = rows_to_typed_table(ordered_rows, unified)
+            fd, tmp_name = tempfile.mkstemp(prefix=".zp_s3_out_", suffix=".parquet", dir=str(self._stage_root))
+            os.close(fd)
+            try:
+                pq.write_table(final_tbl, tmp_name, compression="snappy")
+                parent = obj_path.rsplit("/", 1)[0]
+                if parent and parent != obj_path:
+                    try:
+                        self.fs.create_dir(parent, recursive=True)
+                    except OSError:
+                        pass
+                with open(tmp_name, "rb") as src, self.fs.open_output_stream(obj_path) as dst:
+                    shutil.copyfileobj(src, dst)
+            finally:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+
+    def close(self) -> None:
+        shutil.rmtree(self._stage_root, ignore_errors=True)

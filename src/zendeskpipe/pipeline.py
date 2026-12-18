@@ -1,0 +1,592 @@
+"""Sequential bounded-memory ZendeskPipe V1.0 sync orchestrator."""
+
+from __future__ import annotations
+
+import os
+import sys
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any
+
+from zendeskpipe.destinations.base import SyncDestination
+from zendeskpipe.license import LicenseEntitlements, LicenseError, normalize_subdomain
+from zendeskpipe.state import SyncState, enforce_and_record_subdomain
+from zendeskpipe.transform import (
+    FieldCatalog,
+    build_table_schema,
+    transform_group,
+    transform_metric_set,
+    transform_organization,
+    transform_satisfaction_rating,
+    transform_ticket,
+    transform_ticket_event,
+    transform_ticket_field,
+    transform_ticket_metric_event,
+    transform_user,
+)
+from zendeskpipe.zendesk_client import (
+    ZendeskAPIError,
+    ZendeskClient,
+    ZendeskForbiddenError,
+)
+
+CHUNK_SIZE = 25_000
+
+
+@dataclass
+class SyncConfig:
+    dest_name: str
+    support_type_scope: str = "all"
+    since_days: int | None = None
+    full_refresh: bool = False
+    exclude_comments: bool = False
+    exclude_free_text: bool = False
+    hash_user_pii: bool = False
+    pii_salt: str = ""
+    include_raw_custom_fields: bool = False
+    max_custom_field_columns: int = 150
+    max_runtime_minutes: float | None = None
+
+
+@dataclass
+class SyncResult:
+    exit_code: int
+    tier: str
+    subdomain: str
+    truncated: bool = False
+    partial_runtime: bool = False
+    rows_by_table: dict[str, int] = field(default_factory=dict)
+    skipped_streams: dict[str, str] = field(default_factory=dict)
+    contacted_hosts: list[str] = field(default_factory=list)
+    effective_since_days: int | None = None
+
+
+def _capped_page_limits(tier: str) -> dict[str, int]:
+    """Burst-safe page caps when a ticket cap is active (Free Sandbox finishes in <30s)."""
+    if tier == "free":
+        return {
+            "ticket_events": 10,
+            "ticket_metric_events": 5,
+            "satisfaction_ratings": 5,
+            "users": 5,
+            "organizations": 5,
+        }
+    if tier == "starter":
+        return {
+            "ticket_events": 25,
+            "ticket_metric_events": 15,
+            "satisfaction_ratings": 15,
+            "users": 25,
+            "organizations": 10,
+        }
+    return {
+        "ticket_events": 100,
+        "ticket_metric_events": 50,
+        "satisfaction_ratings": 50,
+        "users": 100,
+        "organizations": 25,
+    }
+
+
+class _BudgetTracker:
+    def __init__(self, max_minutes: float | None) -> None:
+        self._start = time.monotonic()
+        self._max_seconds = (max_minutes * 60.0) if max_minutes else None
+
+    def exceeded(self) -> bool:
+        if self._max_seconds is None:
+            return False
+        return (time.monotonic() - self._start) >= self._max_seconds
+
+
+def _flush_buffer(
+    dest: SyncDestination,
+    table_name: str,
+    buf: list[dict[str, Any]],
+    schema: Any,
+    counts: dict[str, int],
+) -> None:
+    if not buf:
+        return
+    dest.write_chunk(table_name, buf, schema)
+    counts[table_name] = counts.get(table_name, 0) + len(buf)
+    buf.clear()
+
+
+def run_sync(
+    client: ZendeskClient,
+    dest: SyncDestination,
+    entitlements: LicenseEntitlements,
+    config: SyncConfig,
+) -> SyncResult:
+    """Execute sequential, bounded-memory incremental Zendesk sync."""
+    if config.dest_name not in entitlements.allowed_destinations:
+        raise LicenseError(
+            f"Destination '{config.dest_name}' is not allowed on tier '{entitlements.tier}'."
+        )
+    if config.hash_user_pii and not config.pii_salt:
+        raise ValueError(
+            "--hash-user-pii requires ZENDESKPIPE_PII_SALT environment variable to be set."
+        )
+
+    effective_exclude_comments = config.exclude_comments or config.exclude_free_text
+    subdomain = normalize_subdomain(client.subdomain)
+    source_key = f"https://{subdomain}.zendesk.com::{config.support_type_scope}"
+    synced_at = datetime.now(timezone.utc)
+    now_epoch = int(synced_at.timestamp())
+
+    if entitlements.days_until_expiry is not None and entitlements.days_until_expiry <= 7:
+        print(
+            f"[ZendeskPipe] WARNING: License key expires in {entitlements.days_until_expiry} day(s) "
+            f"({entitlements.expires_at}). Renew at https://www.theoaklabs.com/zendeskpipe",
+            file=sys.stderr,
+        )
+
+    state: SyncState = dest.load_state()
+    enforce_and_record_subdomain(state, entitlements, subdomain)
+    if config.full_refresh:
+        state.reset_source(source_key)
+
+    effective_since_days = config.since_days
+    if entitlements.tier == "free" and effective_since_days is None and not config.full_refresh:
+        effective_since_days = 30
+        print(
+            "[ZendeskPipe] Free Sandbox default: applying --since-days 30 for fast <60s evaluation.",
+            file=sys.stderr,
+        )
+
+    default_start_epoch = (
+        max(0, now_epoch - effective_since_days * 86400)
+        if effective_since_days is not None
+        else 0
+    )
+
+    budget = _BudgetTracker(config.max_runtime_minutes)
+    counts: dict[str, int] = {}
+    skipped: dict[str, str] = {}
+    truncated = False
+    partial_runtime = False
+
+    # 1. Catalog metadata (must run before tickets so explicit Arrow schemas avoid pa.null()).
+    raw_fields = client.fetch_ticket_fields()
+    pinned_map = state.get_field_column_map(source_key)
+    field_catalog = FieldCatalog.build(
+        raw_fields,
+        pinned_map,
+        max_columns=config.max_custom_field_columns,
+        include_raw=config.include_raw_custom_fields,
+    )
+    tf_schema = build_table_schema("ticket_fields")
+    tf_rows = [transform_ticket_field(f, field_catalog, synced_at=synced_at) for f in raw_fields]
+    _flush_buffer(dest, "ticket_fields", tf_rows, tf_schema, counts)
+    dest.flush_stream("ticket_fields")
+    dest.save_state(state)
+
+    raw_groups = client.fetch_groups()
+    grp_schema = build_table_schema("groups")
+    grp_rows = [transform_group(g, synced_at=synced_at) for g in raw_groups]
+    _flush_buffer(dest, "groups", grp_rows, grp_schema, counts)
+    dest.flush_stream("groups")
+
+    try:
+        client.fetch_sla_policies()
+    except ZendeskForbiddenError as exc:
+        skipped["sla_policies"] = f"HTTP 403 (plan/scope gated): {str(exc)[:120]}"
+    except ZendeskAPIError as exc:
+        if exc.status_code == 404:
+            skipped["sla_policies"] = "HTTP 404 (unavailable on plan)"
+        else:
+            raise
+
+    # 2. Tickets + sideloaded metric_sets (cursor incremental).
+    t_state = state.get_stream(source_key, "tickets")
+    t_cursor = None if config.full_refresh else t_state.get("after_cursor")
+    t_start = default_start_epoch if not t_cursor else 0
+    t_schema = build_table_schema("tickets", field_catalog)
+    m_schema = build_table_schema("ticket_metrics")
+    t_buf: list[dict[str, Any]] = []
+    m_buf: list[dict[str, Any]] = []
+    synced_ticket_ids: set[int] = set()
+    tickets_seen = 0
+    last_t_cursor: str | None = t_cursor
+    t_completed = True
+    max_tickets = entitlements.max_tickets
+
+    for page in client.iter_tickets_cursor(
+        start_time=t_start,
+        after_cursor=t_cursor,
+        support_type_scope=config.support_type_scope,
+    ):
+        for raw_t in page.items:
+            if max_tickets is not None and tickets_seen >= max_tickets:
+                truncated = True
+                t_completed = False
+                print(
+                    f"[ZendeskPipe] Reached '{entitlements.tier}' tier cap ({max_tickets:,} tickets). "
+                    "Child streams will filter strictly to synced ticket IDs and watermarks will stay frozen.",
+                    file=sys.stderr,
+                )
+                break
+            row = transform_ticket(
+                raw_t,
+                field_catalog,
+                synced_at=synced_at,
+                exclude_free_text=config.exclude_free_text,
+            )
+            tid = row.get("ticket_id")
+            if tid is not None:
+                synced_ticket_ids.add(int(tid))
+            t_buf.append(row)
+            tickets_seen += 1
+            if len(t_buf) >= CHUNK_SIZE:
+                _flush_buffer(dest, "tickets", t_buf, t_schema, counts)
+
+        for raw_ms in page.metric_sets:
+            ms_tid = raw_ms.get("ticket_id")
+            if max_tickets is not None and ms_tid is not None and int(ms_tid) not in synced_ticket_ids:
+                continue
+            m_buf.append(transform_metric_set(raw_ms, synced_at=synced_at))
+            if len(m_buf) >= CHUNK_SIZE:
+                _flush_buffer(dest, "ticket_metrics", m_buf, m_schema, counts)
+
+        if truncated:
+            break
+        if page.after_cursor:
+            last_t_cursor = page.after_cursor
+        if budget.exceeded() and not page.is_final:
+            partial_runtime = True
+            t_completed = False
+            break
+
+    _flush_buffer(dest, "tickets", t_buf, t_schema, counts)
+    dest.flush_stream("tickets")
+    _flush_buffer(dest, "ticket_metrics", m_buf, m_schema, counts)
+    dest.flush_stream("ticket_metrics")
+    if not truncated:
+        state.set_cursor_stream(
+            source_key,
+            "tickets",
+            last_t_cursor,
+            completed=t_completed,
+            rows_last_run=tickets_seen,
+        )
+        dest.save_state(state)
+
+    if partial_runtime:
+        return SyncResult(
+            exit_code=3,
+            tier=entitlements.tier,
+            subdomain=subdomain,
+            truncated=truncated,
+            partial_runtime=True,
+            rows_by_table=counts,
+            skipped_streams=skipped,
+            contacted_hosts=client.contacted_hosts,
+            effective_since_days=effective_since_days,
+        )
+
+    page_caps = _capped_page_limits(entitlements.tier) if max_tickets is not None else {}
+
+    # 3. Users (cursor incremental).
+    u_state = state.get_stream(source_key, "users")
+    u_cursor = None if config.full_refresh else u_state.get("after_cursor")
+    u_start = default_start_epoch if not u_cursor else 0
+    u_schema = build_table_schema("users")
+    u_buf: list[dict[str, Any]] = []
+    u_seen = 0
+    last_u_cursor: str | None = u_cursor
+    u_completed = True
+    for page in client.iter_users_cursor(
+        start_time=u_start,
+        after_cursor=u_cursor,
+        max_pages=page_caps.get("users"),
+    ):
+        for raw_u in page.items:
+            u_buf.append(
+                transform_user(
+                    raw_u,
+                    synced_at=synced_at,
+                    hash_user_pii=config.hash_user_pii,
+                    pii_salt=config.pii_salt,
+                    exclude_free_text=config.exclude_free_text,
+                )
+            )
+            u_seen += 1
+            if len(u_buf) >= CHUNK_SIZE:
+                _flush_buffer(dest, "users", u_buf, u_schema, counts)
+        if page.after_cursor:
+            last_u_cursor = page.after_cursor
+        if budget.exceeded() and not page.is_final:
+            partial_runtime = True
+            u_completed = False
+            break
+    _flush_buffer(dest, "users", u_buf, u_schema, counts)
+    dest.flush_stream("users")
+    if not truncated:
+        state.set_cursor_stream(
+            source_key,
+            "users",
+            last_u_cursor,
+            completed=u_completed,
+            rows_last_run=u_seen,
+        )
+        dest.save_state(state)
+
+    if partial_runtime:
+        return SyncResult(
+            exit_code=3,
+            tier=entitlements.tier,
+            subdomain=subdomain,
+            truncated=truncated,
+            partial_runtime=True,
+            rows_by_table=counts,
+            skipped_streams=skipped,
+            contacted_hosts=client.contacted_hosts,
+            effective_since_days=effective_since_days,
+        )
+
+    # 4. Organizations (time incremental, 10 rpm).
+    o_state = state.get_stream(source_key, "organizations")
+    o_wm = 0 if config.full_refresh else int(o_state.get("watermark_epoch") or 0)
+    o_start = o_wm if o_wm > 0 else default_start_epoch
+    o_schema = build_table_schema("organizations")
+    o_buf: list[dict[str, Any]] = []
+    o_seen = 0
+    o_high: int | None = None
+    o_completed = True
+    for page in client.iter_organizations(
+        start_time=o_start,
+        max_pages=page_caps.get("organizations"),
+    ):
+        for raw_o in page.items:
+            o_buf.append(
+                transform_organization(
+                    raw_o,
+                    synced_at=synced_at,
+                    exclude_free_text=config.exclude_free_text,
+                )
+            )
+            o_seen += 1
+            if len(o_buf) >= CHUNK_SIZE:
+                _flush_buffer(dest, "organizations", o_buf, o_schema, counts)
+        if page.end_time is not None:
+            o_high = max(o_high or 0, page.end_time)
+        if budget.exceeded() and not page.is_final:
+            partial_runtime = True
+            o_completed = False
+            break
+    _flush_buffer(dest, "organizations", o_buf, o_schema, counts)
+    dest.flush_stream("organizations")
+    if not truncated:
+        state.advance_watermark_stream(
+            source_key,
+            "organizations",
+            o_high,
+            completed=o_completed,
+            rows_last_run=o_seen,
+        )
+        dest.save_state(state)
+
+    if partial_runtime:
+        return SyncResult(
+            exit_code=3,
+            tier=entitlements.tier,
+            subdomain=subdomain,
+            truncated=truncated,
+            partial_runtime=True,
+            rows_by_table=counts,
+            skipped_streams=skipped,
+            contacted_hosts=client.contacted_hosts,
+            effective_since_days=effective_since_days,
+        )
+
+    # 5. Ticket Metric Events (raw immutable SLA ledger, 10 rpm, graceful 403/404 skip).
+    # Child streams ALWAYS start from saved watermark or effective lookback (never min(created_at)).
+    tme_state = state.get_stream(source_key, "ticket_metric_events")
+    tme_wm = 0 if config.full_refresh else int(tme_state.get("watermark_epoch") or 0)
+    tme_start = tme_wm if tme_wm > 0 else default_start_epoch
+    tme_schema = build_table_schema("ticket_metric_events")
+    tme_buf: list[dict[str, Any]] = []
+    tme_seen = 0
+    tme_high: int | None = None
+    tme_completed = True
+    try:
+        for page in client.iter_ticket_metric_events(
+            start_time=tme_start,
+            max_pages=page_caps.get("ticket_metric_events"),
+        ):
+            for raw_ev in page.items:
+                row = transform_ticket_metric_event(raw_ev, synced_at=synced_at)
+                if max_tickets is not None and row.get("ticket_id") not in synced_ticket_ids:
+                    continue
+                tme_buf.append(row)
+                tme_seen += 1
+                if len(tme_buf) >= CHUNK_SIZE:
+                    _flush_buffer(dest, "ticket_metric_events", tme_buf, tme_schema, counts)
+            if page.end_time is not None:
+                tme_high = max(tme_high or 0, page.end_time)
+            if budget.exceeded() and not page.is_final:
+                partial_runtime = True
+                tme_completed = False
+                break
+        _flush_buffer(dest, "ticket_metric_events", tme_buf, tme_schema, counts)
+        dest.flush_stream("ticket_metric_events")
+        if not truncated:
+            state.advance_watermark_stream(
+                source_key,
+                "ticket_metric_events",
+                tme_high,
+                completed=tme_completed,
+                rows_last_run=tme_seen,
+            )
+            dest.save_state(state)
+    except ZendeskForbiddenError as exc:
+        skipped["ticket_metric_events"] = f"HTTP 403 (plan/scope gated): {str(exc)[:120]}"
+    except ZendeskAPIError as exc:
+        if exc.status_code == 404:
+            skipped["ticket_metric_events"] = "HTTP 404 (unavailable on plan)"
+        else:
+            raise
+
+    if partial_runtime:
+        return SyncResult(
+            exit_code=3,
+            tier=entitlements.tier,
+            subdomain=subdomain,
+            truncated=truncated,
+            partial_runtime=True,
+            rows_by_table=counts,
+            skipped_streams=skipped,
+            contacted_hosts=client.contacted_hosts,
+            effective_since_days=effective_since_days,
+        )
+
+    # 6. Ticket Events -> ticket_field_history + ticket_comments (20 rpm).
+    te_state = state.get_stream(source_key, "ticket_events")
+    te_wm = 0 if config.full_refresh else int(te_state.get("watermark_epoch") or 0)
+    te_start = te_wm if te_wm > 0 else default_start_epoch
+    hist_schema = build_table_schema("ticket_field_history")
+    cmt_schema = build_table_schema("ticket_comments")
+    hist_buf: list[dict[str, Any]] = []
+    cmt_buf: list[dict[str, Any]] = []
+    te_seen = 0
+    te_high: int | None = None
+    te_completed = True
+    for page in client.iter_ticket_events(
+        start_time=te_start,
+        include_comments=not effective_exclude_comments,
+        support_type_scope=config.support_type_scope,
+        max_pages=page_caps.get("ticket_events"),
+    ):
+        for raw_te in page.items:
+            raw_tid = raw_te.get("ticket_id")
+            if max_tickets is not None and raw_tid is not None and int(raw_tid) not in synced_ticket_ids:
+                continue
+            h_rows, c_rows = transform_ticket_event(
+                raw_te,
+                field_catalog,
+                synced_at=synced_at,
+                include_comments=not effective_exclude_comments,
+                exclude_free_text=config.exclude_free_text,
+            )
+            hist_buf.extend(h_rows)
+            cmt_buf.extend(c_rows)
+            te_seen += len(h_rows) + len(c_rows)
+            if len(hist_buf) >= CHUNK_SIZE:
+                _flush_buffer(dest, "ticket_field_history", hist_buf, hist_schema, counts)
+            if len(cmt_buf) >= CHUNK_SIZE:
+                _flush_buffer(dest, "ticket_comments", cmt_buf, cmt_schema, counts)
+        if page.end_time is not None:
+            te_high = max(te_high or 0, page.end_time)
+        if budget.exceeded() and not page.is_final:
+            partial_runtime = True
+            te_completed = False
+            break
+    _flush_buffer(dest, "ticket_field_history", hist_buf, hist_schema, counts)
+    dest.flush_stream("ticket_field_history")
+    _flush_buffer(dest, "ticket_comments", cmt_buf, cmt_schema, counts)
+    dest.flush_stream("ticket_comments")
+    if not truncated:
+        state.advance_watermark_stream(
+            source_key,
+            "ticket_events",
+            te_high,
+            completed=te_completed,
+            rows_last_run=te_seen,
+        )
+        dest.save_state(state)
+
+    if partial_runtime:
+        return SyncResult(
+            exit_code=3,
+            tier=entitlements.tier,
+            subdomain=subdomain,
+            truncated=truncated,
+            partial_runtime=True,
+            rows_by_table=counts,
+            skipped_streams=skipped,
+            contacted_hosts=client.contacted_hosts,
+            effective_since_days=effective_since_days,
+        )
+
+    # 7. Satisfaction Ratings (7-day lookback, sort=created_at, graceful 403/404 skip).
+    sr_state = state.get_stream(source_key, "satisfaction_ratings")
+    sr_wm = 0 if config.full_refresh else int(sr_state.get("watermark_epoch") or 0)
+    sr_start = sr_wm if sr_wm > 0 else default_start_epoch
+    sr_schema = build_table_schema("satisfaction_ratings")
+    sr_buf: list[dict[str, Any]] = []
+    sr_seen = 0
+    sr_high: int | None = None
+    try:
+        for page in client.iter_satisfaction_ratings(
+            start_time=sr_start,
+            max_pages=page_caps.get("satisfaction_ratings"),
+        ):
+            for raw_sr in page.items:
+                row = transform_satisfaction_rating(
+                    raw_sr,
+                    synced_at=synced_at,
+                    exclude_free_text=config.exclude_free_text,
+                )
+                if max_tickets is not None and row.get("ticket_id") not in synced_ticket_ids:
+                    continue
+                sr_buf.append(row)
+                sr_seen += 1
+                if len(sr_buf) >= CHUNK_SIZE:
+                    _flush_buffer(dest, "satisfaction_ratings", sr_buf, sr_schema, counts)
+            if page.end_time is not None:
+                sr_high = max(sr_high or 0, page.end_time)
+        _flush_buffer(dest, "satisfaction_ratings", sr_buf, sr_schema, counts)
+        dest.flush_stream("satisfaction_ratings")
+        if not truncated:
+            state.advance_watermark_stream(
+                source_key,
+                "satisfaction_ratings",
+                sr_high,
+                completed=True,
+                rows_last_run=sr_seen,
+                overlap_seconds=0,
+            )
+            dest.save_state(state)
+    except ZendeskForbiddenError as exc:
+        skipped["satisfaction_ratings"] = f"HTTP 403 (plan/scope gated): {str(exc)[:120]}"
+    except ZendeskAPIError as exc:
+        if exc.status_code == 404:
+            skipped["satisfaction_ratings"] = "HTTP 404 (unavailable on plan)"
+        else:
+            raise
+
+    # Persist final state (including field_column_map & licensed_subdomains).
+    dest.save_state(state)
+    return SyncResult(
+        exit_code=2 if truncated else 0,
+        tier=entitlements.tier,
+        subdomain=subdomain,
+        truncated=truncated,
+        partial_runtime=False,
+        rows_by_table=counts,
+        skipped_streams=skipped,
+        contacted_hosts=client.contacted_hosts,
+        effective_since_days=effective_since_days,
+    )

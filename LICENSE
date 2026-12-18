@@ -1,0 +1,41 @@
+Oak Labs LLC Source-Available License (Version 1.0)
+Copyright (c) 2026 Oak Labs LLC. All rights reserved.
+
+1. Source Inspection and Audit
+Oak Labs LLC grants you a non-exclusive, non-transferable license to view,
+clone, build, and audit this source code solely to evaluate ZendeskPipe, verify
+zero outbound telemetry/egress, and operate ZendeskPipe in accordance with this
+License.
+
+2. Free Sandbox Mode
+You may run unmodified builds of ZendeskPipe internally for commercial or
+non-commercial use at no charge in Free Sandbox Mode (`zendeskpipe audit`,
+`zendeskpipe doctor`, and sync within the Free Sandbox cap of 1,000 tickets per
+run and 1 Zendesk subdomain across all 5 destinations), provided all copyright
+notices and this License remain intact.
+
+3. Commercial Tiers (Starter, Team, Scale)
+Paid tiers with higher or unlimited ticket caps and multiple Zendesk subdomains
+(Starter: up to 50,000 tickets, 1 subdomain; Team: up to 250,000 tickets, 3
+subdomains; Scale: unlimited tickets and subdomains) require a valid, active
+offline Ed25519 `ZP1` license key issued by Oak Labs LLC for your organization
+(https://www.theoaklabs.com/zendeskpipe or support@theoaklabs.com).
+
+4. Restrictions
+You may NOT:
+(a) Bypass, disable, tamper with, patch out, or circumvent the Ed25519 license
+    verification logic, public key, or tier/ticket/subdomain limits in any build
+    or deployment.
+(b) Redistribute modified builds of ZendeskPipe with altered license checks,
+    substituted public keys, or unlocked paid limits.
+(c) Host, manage, resell, sublicense, or offer ZendeskPipe (or any derivative or
+    wrapper) as a hosted SaaS, multi-tenant ETL service, or competing commercial
+    connector product for third parties.
+
+5. Disclaimer of Warranty and Limitation of Liability
+THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL OAK
+LABS LLC BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY ARISING FROM, OUT
+OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

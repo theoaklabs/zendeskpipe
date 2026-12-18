@@ -1,0 +1,233 @@
+name: "ZendeskPipe - Zendesk Support & SLA Sync"
+description: "Zero-egress Zendesk Support & SLA sync (OAuth) to Postgres, S3/Parquet, BigQuery, or Snowflake."
+author: "Oak Labs LLC"
+
+branding:
+  icon: "database"
+  color: "green"
+
+inputs:
+  command:
+    description: "ZendeskPipe CLI subcommand: audit, doctor, sync, or check-license"
+    required: false
+    default: "sync"
+  subdomain:
+    description: "Zendesk subdomain or URL (e.g. yourcompany or https://yourcompany.zendesk.com)"
+    required: true
+  auth_mode:
+    description: "Zendesk auth mode: oauth (Confidential client_credentials) or api-token (legacy)"
+    required: false
+    default: "oauth"
+  client_id:
+    description: "Zendesk Confidential OAuth client identifier"
+    required: false
+    default: ""
+  client_secret:
+    description: "Zendesk Confidential OAuth client secret"
+    required: false
+    default: ""
+  oauth_scope:
+    description: "Zendesk OAuth scope (default read)"
+    required: false
+    default: "read"
+  email:
+    description: "Legacy Zendesk agent email (for deprecated api-token mode only)"
+    required: false
+    default: ""
+  api_token:
+    description: "Legacy Zendesk API token (shutting down April 30, 2027)"
+    required: false
+    default: ""
+  support_type_scope:
+    description: "Ticket scope: all, agent, or ai_agent (default all)"
+    required: false
+    default: "all"
+  dest:
+    description: "Target destination: parquet, s3, postgres, bigquery, or snowflake"
+    required: false
+    default: "s3"
+  since_days:
+    description: "Optional initial lookback window in days (Free Sandbox defaults to 30)"
+    required: false
+    default: ""
+  s3_uri:
+    description: "Target S3 URI for --dest s3 (e.g. s3://my-bucket/zendeskpipe)"
+    required: false
+    default: ""
+  s3_endpoint_url:
+    description: "Optional custom S3 endpoint (Cloudflare R2 or MinIO)"
+    required: false
+    default: ""
+  aws_region:
+    description: "Optional AWS region for --dest s3"
+    required: false
+    default: ""
+  postgres_dsn:
+    description: "PostgreSQL DSN for --dest postgres"
+    required: false
+    default: ""
+  pg_schema:
+    description: "PostgreSQL schema name"
+    required: false
+    default: "zendesk"
+  bq_project:
+    description: "GCP project ID for --dest bigquery"
+    required: false
+    default: ""
+  bq_dataset:
+    description: "BigQuery dataset ID"
+    required: false
+    default: "zendeskpipe"
+  bq_location:
+    description: "Optional BigQuery dataset location"
+    required: false
+    default: ""
+  sf_account:
+    description: "Snowflake account identifier"
+    required: false
+    default: ""
+  sf_user:
+    description: "Snowflake username"
+    required: false
+    default: ""
+  sf_database:
+    description: "Snowflake database"
+    required: false
+    default: ""
+  sf_schema:
+    description: "Snowflake schema"
+    required: false
+    default: "PUBLIC"
+  sf_warehouse:
+    description: "Snowflake warehouse"
+    required: false
+    default: ""
+  sf_role:
+    description: "Snowflake role"
+    required: false
+    default: ""
+  license_key:
+    description: "Offline Ed25519 ZP1 license key (optional for Free Sandbox <= 1,000 tickets)"
+    required: false
+    default: ""
+  exclude_comments:
+    description: "Do not fetch or store ticket_comments (true/false)"
+    required: false
+    default: "false"
+  exclude_free_text:
+    description: "Null free-text fields and skip comments deterministically (true/false)"
+    required: false
+    default: "false"
+  hash_user_pii:
+    description: "Replace users.email/phone/name with salted SHA-256 hashes (true/false)"
+    required: false
+    default: "false"
+  include_raw_custom_fields:
+    description: "Emit companion cf_*_raw columns for tagger/multiselect fields (true/false)"
+    required: false
+    default: "false"
+  max_custom_field_columns:
+    description: "Max flattened cf_* columns on tickets table"
+    required: false
+    default: "150"
+  partition_by_month:
+    description: "Partition high-volume Parquet/S3 tables by year=/month= (true/false)"
+    required: false
+    default: "true"
+  max_runtime_minutes:
+    description: "Graceful runtime budget cap for large backfills (exits 3 on partial)"
+    required: false
+    default: ""
+  full_refresh:
+    description: "Ignore saved watermarks and re-sync from scratch (true/false)"
+    required: false
+    default: "false"
+  log_http_hosts:
+    description: "Emit unique HTTP hosts contacted for zero-egress audit (true/false)"
+    required: false
+    default: "true"
+  image:
+    description: "Container image reference"
+    required: false
+    default: "ghcr.io/theoaklabs/zendeskpipe:v1"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run ZendeskPipe container
+      shell: bash
+      env:
+        ZENDESK_SUBDOMAIN: ${{ inputs.subdomain }}
+        ZENDESK_CLIENT_ID: ${{ inputs.client_id }}
+        ZENDESK_CLIENT_SECRET: ${{ inputs.client_secret }}
+        ZENDESK_OAUTH_SCOPE: ${{ inputs.oauth_scope }}
+        ZENDESK_EMAIL: ${{ inputs.email }}
+        ZENDESK_API_TOKEN: ${{ inputs.api_token }}
+        ZENDESKPIPE_LICENSE_KEY: ${{ inputs.license_key }}
+        ZENDESKPIPE_S3_URI: ${{ inputs.s3_uri }}
+        S3_ENDPOINT_URL: ${{ inputs.s3_endpoint_url }}
+        AWS_REGION: ${{ inputs.aws_region }}
+        POSTGRES_DSN: ${{ inputs.postgres_dsn }}
+        PG_SCHEMA: ${{ inputs.pg_schema }}
+        BQ_PROJECT: ${{ inputs.bq_project }}
+        BQ_DATASET: ${{ inputs.bq_dataset }}
+        BQ_LOCATION: ${{ inputs.bq_location }}
+        SNOWFLAKE_ACCOUNT: ${{ inputs.sf_account }}
+        SNOWFLAKE_USER: ${{ inputs.sf_user }}
+        SNOWFLAKE_DATABASE: ${{ inputs.sf_database }}
+        SNOWFLAKE_SCHEMA: ${{ inputs.sf_schema }}
+        SNOWFLAKE_WAREHOUSE: ${{ inputs.sf_warehouse }}
+        SNOWFLAKE_ROLE: ${{ inputs.sf_role }}
+        ZP_CMD: ${{ inputs.command }}
+        ZP_AUTH_MODE: ${{ inputs.auth_mode }}
+        ZP_SCOPE: ${{ inputs.support_type_scope }}
+        ZP_DEST: ${{ inputs.dest }}
+        ZP_SINCE_DAYS: ${{ inputs.since_days }}
+        ZP_EXCLUDE_COMMENTS: ${{ inputs.exclude_comments }}
+        ZP_EXCLUDE_FREE_TEXT: ${{ inputs.exclude_free_text }}
+        ZP_HASH_USER_PII: ${{ inputs.hash_user_pii }}
+        ZP_INCLUDE_RAW_CF: ${{ inputs.include_raw_custom_fields }}
+        ZP_MAX_CF: ${{ inputs.max_custom_field_columns }}
+        ZP_PARTITION: ${{ inputs.partition_by_month }}
+        ZP_MAX_RUNTIME: ${{ inputs.max_runtime_minutes }}
+        ZP_FULL: ${{ inputs.full_refresh }}
+        ZP_LOG_HOSTS: ${{ inputs.log_http_hosts }}
+        ZP_IMAGE: ${{ inputs.image }}
+      run: |
+        set -euo pipefail
+        ARGS=("${ZP_CMD}")
+        if [ "${ZP_CMD}" = "check-license" ] || [ "${ZP_CMD}" = "license-info" ]; then
+          ARGS+=(--subdomain "${ZENDESK_SUBDOMAIN}")
+        else
+          ARGS+=(--subdomain "${ZENDESK_SUBDOMAIN}" --auth-mode "${ZP_AUTH_MODE}")
+          if [ "${ZP_LOG_HOSTS}" = "true" ]; then ARGS+=(--log-http-hosts); fi
+        fi
+
+        if [ "${ZP_CMD}" = "sync" ]; then
+          ARGS+=(--dest "${ZP_DEST}" --support-type-scope "${ZP_SCOPE}" --max-custom-field-columns "${ZP_MAX_CF}")
+          if [ -n "${ZP_SINCE_DAYS}" ]; then ARGS+=(--since-days "${ZP_SINCE_DAYS}"); fi
+          if [ "${ZP_EXCLUDE_COMMENTS}" = "true" ]; then ARGS+=(--exclude-comments); fi
+          if [ "${ZP_EXCLUDE_FREE_TEXT}" = "true" ]; then ARGS+=(--exclude-free-text); fi
+          if [ "${ZP_HASH_USER_PII}" = "true" ]; then ARGS+=(--hash-user-pii); fi
+          if [ "${ZP_INCLUDE_RAW_CF}" = "true" ]; then ARGS+=(--include-raw-custom-fields); fi
+          if [ "${ZP_PARTITION}" = "false" ]; then ARGS+=(--no-partition-by-month); fi
+          if [ -n "${ZP_MAX_RUNTIME}" ]; then ARGS+=(--max-runtime-minutes "${ZP_MAX_RUNTIME}"); fi
+          if [ "${ZP_FULL}" = "true" ]; then ARGS+=(--full-refresh); fi
+          if [ "${ZP_DEST}" = "parquet" ]; then
+            mkdir -p "${GITHUB_WORKSPACE:-$PWD}/out"
+            ARGS+=(--output-dir /data/out)
+          fi
+        fi
+
+        docker run --rm \
+          -v "${GITHUB_WORKSPACE:-$PWD}:/data" \
+          -e ZENDESK_SUBDOMAIN -e ZENDESK_CLIENT_ID -e ZENDESK_CLIENT_SECRET -e ZENDESK_OAUTH_SCOPE \
+          -e ZENDESK_EMAIL -e ZENDESK_API_TOKEN \
+          -e ZENDESKPIPE_LICENSE_KEY -e ZENDESKPIPE_PII_SALT \
+          -e ZENDESKPIPE_S3_URI -e S3_ENDPOINT_URL -e AWS_REGION \
+          -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN \
+          -e POSTGRES_DSN -e PG_SCHEMA -e BQ_PROJECT -e BQ_DATASET -e BQ_LOCATION -e GOOGLE_APPLICATION_CREDENTIALS \
+          -e SNOWFLAKE_ACCOUNT -e SNOWFLAKE_USER -e SNOWFLAKE_PASSWORD \
+          -e SNOWFLAKE_PRIVATE_KEY_PATH -e SNOWFLAKE_PRIVATE_KEY_PASSPHRASE \
+          -e SNOWFLAKE_DATABASE -e SNOWFLAKE_SCHEMA -e SNOWFLAKE_WAREHOUSE -e SNOWFLAKE_ROLE \
+          "${ZP_IMAGE}" "${ARGS[@]}"

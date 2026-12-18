@@ -1,0 +1,76 @@
+name: Release Signed Container & Attestations
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build-and-attest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/metadata-action@v5
+        id: meta
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/zendeskpipe
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern=v{{major}}
+
+      - name: Build and push container image
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Install Cosign for keyless OIDC signing
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign container digest with Cosign
+        env:
+          IMAGE_DIGEST: ghcr.io/${{ github.repository_owner }}/zendeskpipe@${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "${IMAGE_DIGEST}"
+
+      - name: Generate CycloneDX SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          image: ghcr.io/${{ github.repository_owner }}/zendeskpipe@${{ steps.push.outputs.digest }}
+          format: cyclonedx-json
+          output-file: zendeskpipe-sbom.cdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Attest SLSA build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/${{ github.repository_owner }}/zendeskpipe
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      - name: Attest CycloneDX SBOM
+        uses: actions/attest-sbom@v2
+        with:
+          subject-name: ghcr.io/${{ github.repository_owner }}/zendeskpipe
+          subject-digest: ${{ steps.push.outputs.digest }}
+          sbom-path: zendeskpipe-sbom.cdx.json
+          push-to-registry: true

@@ -1,0 +1,32 @@
+name: ZendeskPipe Hourly Sync
+
+on:
+  schedule:
+    - cron: "15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - name: Run ZendeskPipe (Confidential OAuth -> S3/R2 Parquet)
+        uses: theoaklabs/zendeskpipe@v1
+        with:
+          command: sync
+          subdomain: ${{ vars.ZENDESK_SUBDOMAIN }}
+          auth_mode: oauth
+          client_id: ${{ secrets.ZENDESK_CLIENT_ID }}
+          client_secret: ${{ secrets.ZENDESK_CLIENT_SECRET }}
+          dest: s3
+          s3_uri: ${{ vars.ZENDESKPIPE_S3_URI }}
+          aws_region: ${{ vars.AWS_REGION }}
+          license_key: ${{ secrets.ZENDESKPIPE_LICENSE_KEY }}
+          max_runtime_minutes: "300"
+          log_http_hosts: "true"
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}

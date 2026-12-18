@@ -1,0 +1,82 @@
+# ZendeskPipe
+
+**Zero-egress Customer-VPC runner syncing Zendesk Support & SLA data into Postgres, Parquet, S3/R2, BigQuery, or Snowflake.**
+
+Built by [Oak Labs LLC](https://www.theoaklabs.com/zendeskpipe) as a signed Docker image and GitHub Action (`theoaklabs/zendeskpipe@v1`). Your Zendesk credentials and customer support transcripts never leave your VPC or GitHub Actions runner.
+
+## Why Teams Run ZendeskPipe
+- **Ready for Zendesk's April 30, 2027 API Token Shutdown:** Uses first-party **Confidential OAuth (`client_credentials`)** by default with automatic in-memory token refresh (proactive refresh before `expires_in` plus single `401` retry). Legacy `--auth-mode api-token` remains available only as a deprecated fallback with loud warnings.
+- **First-Party Incremental Exports:** Runs directly inside your own infrastructure using your own Zendesk OAuth client, staying exempt from third-party `/api/v2/incremental/*` restrictions.
+- **Zero Fivetran MAR Blowups & No Explore 50,000-Row Cap:** Flat monthly pricing regardless of `ticket_field_history` churn or bulk macro updates.
+- **Zero-dbt BI-Ready Tables:** Flattens numeric `custom_fields` into rename-pinned typed `cf_{slug}_{id}` columns, sideloads authoritative `metric_sets` (zero reopen math), keeps raw `ticket_metric_events` immutable, and ships 6 DuckDB-tested SQL starter queries.
+- **Bounded `<512 MB` RAM on 7 GB CI Runners:** Streams sequentially one stream at a time with monthly-partitioned Parquet/S3 output (`year=YYYY/month=MM/`), 5K-row Postgres `COPY` batches, 25K-row BigQuery Parquet staging loads, and 25K-row Snowflake Parquet `PUT`/`COPY`.
+
+## 30-Second Security Verification
+Inspect every outbound HTTP host contacted during any run:
+```bash
+docker run --rm \
+  -e ZENDESK_SUBDOMAIN=yourcompany \
+  -e ZENDESK_CLIENT_ID="$ZENDESK_CLIENT_ID" \
+  -e ZENDESK_CLIENT_SECRET="$ZENDESK_CLIENT_SECRET" \
+  ghcr.io/theoaklabs/zendeskpipe:v1 doctor --log-http-hosts
+```
+Every request is locked strictly to `https://<subdomain>.zendesk.com`. License checks (`ZP1.*` Ed25519 keys) execute 100% offline with zero network calls.
+
+## Quick Start (Confidential OAuth -> Local Parquet)
+1. In Zendesk **Admin Center** -> **Apps and integrations** -> **APIs** -> **OAuth clients** -> **Add OAuth client**.
+2. Choose **Client kind: Confidential**, grant scope `read`, save, and copy the generated secret.
+3. Run preflight, MAR audit, and your first Free Sandbox sync:
+```bash
+# 5-second read-only endpoint preflight
+zendeskpipe doctor --subdomain yourcompany --log-http-hosts
+
+# <10-second MAR & Fivetran savings estimate
+zendeskpipe audit --subdomain yourcompany --log-http-hosts
+
+# Free Sandbox sync (<= 1,000 tickets, defaults to --since-days 30)
+zendeskpipe sync --subdomain yourcompany --dest parquet --output-dir ./out --log-http-hosts
+```
+
+## CLI Commands
+| Command | Purpose |
+|---|---|
+| `zendeskpipe sync` | Incremental sync into `parquet`, `s3`, `postgres`, `bigquery`, or `snowflake` |
+| `zendeskpipe audit` | `<10s` count-based MAR projection, Fivetran cost estimate, Explore 50K check & OAuth readiness |
+| `zendeskpipe doctor` (alias: `verify-auth`) | Tests OAuth `client_credentials` and probes all 9 endpoints individually |
+| `zendeskpipe check-license` (alias: `license-info`) | Offline Ed25519 `ZP1` license inspection |
+
+### Deterministic Privacy Flags (Zero Regex Promises)
+- `--exclude-comments`: Omits `include=comment_events` at the API layer so comment bodies are never fetched.
+- `--exclude-free-text`: Implies `--exclude-comments`, nulls `tickets.subject`, `tickets.description`, `tickets.satisfaction_comment`, `satisfaction_ratings.comment`, custom `text`/`textarea`/`regexp`/`partialcreditcard` fields (and strips them from `custom_fields_json`), nulls those fields in `ticket_field_history.new_value`, and nulls `notes`/`details` on `users` and `organizations`.
+- `--hash-user-pii`: Requires `ZENDESKPIPE_PII_SALT`; replaces `users.name`, `users.email`, and `users.phone` with salted SHA-256 digests (`*_sha256`).
+
+> **Operational Scope & GDPR Note:** Soft-deleted and Day-30 scrubbed tickets are tracked cleanly via `is_deleted`, `is_scrubbed`, and `deleted_detected_at` (preserving previously synced historical columns across repeat scrubbed syncs). Permanently hard-purged GDPR right-to-be-forgotten tickets do not emit a tombstone from Zendesk incremental exports; customer data teams remain responsible for warehouse-side erasure deletes or `--full-refresh` compliance workflows.
+
+## 10 Normalized Tables
+- `tickets` (PK `ticket_id`, monthly-partitioned on Parquet/S3, single typed `cf_{slug}_{id}` columns by default; opt-in `--include-raw-custom-fields`)
+- `ticket_metrics` (PK `ticket_id`, from sideloaded `metric_sets`)
+- `ticket_metric_events` (PK `event_id`, monthly-partitioned immutable SLA/metric ledger)
+- `ticket_field_history` (PK `event_id`, monthly-partitioned dynamic-key `Create`/`Change` rows; use SQL `LAG()` for transitions)
+- `ticket_comments` (PK `comment_id`, monthly-partitioned, skipped with `--exclude-comments`)
+- `users` (PK `user_id`), `organizations` (PK `organization_id`), `groups` (PK `group_id`), `satisfaction_ratings` (PK `rating_id`), `ticket_fields` (PK `field_id`)
+
+## SQL Starter Pack (`sql/`)
+1. `sql/ticket_sla_metrics_view.sql` (deterministic view over `ticket_metric_events`, filtering `event_type <> 'measure'` while preserving legitimate `instance_id = 0` metrics)
+2. `sql/sla_compliance_explore_parity.sql`
+3. `sql/reply_and_resolution_percentiles.sql`
+4. `sql/reopen_rate_and_backlog_aging.sql` (includes `LAG()` status transitions)
+5. `sql/csat_by_group_and_tag.sql`
+6. `sql/custom_field_and_mar_breakdown.sql`
+
+## Pricing (All 5 Destinations Included on Every Tier)
+| Tier | Monthly (14-Day Free Trial) | Annual (20% Off) | Ticket Cap | Subdomains |
+|---|---|---|---|---|
+| **Free Sandbox** | `$0` | `$0` | `1,000` / run | `1` |
+| **Starter** | `$99/mo` | `$950/yr` | `50,000` / run | `1` |
+| **Team** | `$249/mo` | `$2,390/yr` | `250,000` / run | `3` |
+| **Scale** | `$449/mo` | `$4,310/yr` | Unlimited | Unlimited |
+
+Get a license key at [theoaklabs.com/zendeskpipe](https://www.theoaklabs.com/zendeskpipe) or email `support@theoaklabs.com`.
+
+## License
+Source-available for inspection and audit under the Oak Labs LLC Source-Available License ([LICENSE](./LICENSE)).

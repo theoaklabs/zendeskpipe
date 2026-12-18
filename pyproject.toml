@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zendeskpipe"
+version = "1.0.0"
+description = "Customer-VPC Docker and GitHub Action runner syncing Zendesk Support & SLA data into Postgres, Parquet, S3/R2, BigQuery, and Snowflake."
+readme = "README.md"
+license = { text = "Oak Labs LLC Source-Available License (see LICENSE)" }
+requires-python = ">=3.11"
+authors = [
+  { name = "Oak Labs LLC", email = "support@theoaklabs.com" }
+]
+dependencies = [
+  "httpx>=0.27.0",
+  "pyarrow>=18.0.0",
+  "psycopg[binary]>=3.2.0",
+  "cryptography>=43.0.0",
+  "click>=8.1.7",
+]
+
+[project.optional-dependencies]
+bigquery = [
+  "google-cloud-bigquery>=3.25.0",
+]
+snowflake = [
+  "snowflake-connector-python>=3.12.0",
+]
+dev = [
+  "pytest>=8.3.0",
+  "respx>=0.21.0",
+  "duckdb>=1.1.0",
+]
+
+[project.scripts]
+zendeskpipe = "zendeskpipe.cli:main"
+
+[project.urls]
+Homepage = "https://www.theoaklabs.com/zendeskpipe"
+Documentation = "https://www.theoaklabs.com/zendeskpipe"
+Repository = "https://github.com/theoaklabs/zendeskpipe"
+"Container Image" = "https://ghcr.io/theoaklabs/zendeskpipe"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]
