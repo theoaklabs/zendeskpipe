@@ -1,0 +1,37 @@
+name: Feature or Schema Request
+description: Request a new warehouse destination, Zendesk endpoint, custom field handling, or SQL starter query.
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: category
+    attributes:
+      label: Request Category
+      options:
+        - Warehouse / Destination
+        - Zendesk Endpoint or Custom Field
+        - SQL Starter Query
+        - OAuth / Privacy / Security
+        - Documentation / Other
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem to Solve
+      description: Describe the analytics, SLA reporting, migration, or compliance workflow this would unblock.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Share example flags, table columns, SQL output, or warehouse specifics if you have them.
+    validations:
+      required: false
+  - type: input
+    id: scale
+    attributes:
+      label: Approximate Ticket Volume & Destination (optional)
+      placeholder: "e.g. 120k tickets -> BigQuery"
+    validations:
+      required: false

@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Live CLI Demo & Savings Calculator
+    url: https://www.theoaklabs.com/zendeskpipe#calculator
+    about: Watch a real ZendeskPipe run and estimate Fivetran MAR savings before opening an issue.
+  - name: Pricing & Offline Licensing
+    url: https://www.theoaklabs.com/zendeskpipe#pricing
+    about: Compare Starter, Team, and Scale tiers, 14-day free trial details, and annual license key delivery.
+  - name: Privacy & Security Overview
+    url: https://www.theoaklabs.com/privacy
+    about: Review Oak Labs LLC zero-egress architecture and data handling terms. For vulnerabilities, see SECURITY.md.

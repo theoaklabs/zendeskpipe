@@ -1,8 +1,15 @@
 # ZendeskPipe
 
+[![Live Demo](https://img.shields.io/badge/Live_Demo_%26_Calculator-theoaklabs.com-0891b2)](https://www.theoaklabs.com/zendeskpipe)
+[![Release](https://img.shields.io/github/v/release/theoaklabs/zendeskpipe)](https://github.com/theoaklabs/zendeskpipe/releases)
+[![GHCR](https://img.shields.io/badge/GHCR-ghcr.io%2Ftheoaklabs%2Fzendeskpipe%3Av1-1e293b)](https://github.com/theoaklabs/zendeskpipe/pkgs/container/zendeskpipe)
+[![License](https://img.shields.io/badge/License-Source--Available-0f766e)](./LICENSE)
+
 **Zero-egress Customer-VPC runner syncing Zendesk Support & SLA data into Postgres, Parquet, S3/R2, BigQuery, or Snowflake.**
 
 Built by [Oak Labs LLC](https://www.theoaklabs.com/zendeskpipe) as a signed Docker image and GitHub Action (`theoaklabs/zendeskpipe@v1`). Your Zendesk credentials and customer support transcripts never leave your VPC or GitHub Actions runner.
+
+> **See it live:** Watch the real CLI screen recording and model your Fivetran MAR savings at **[theoaklabs.com/zendeskpipe#calculator](https://www.theoaklabs.com/zendeskpipe#calculator)**.
 
 ## Why Teams Run ZendeskPipe
 - **Ready for Zendesk's April 30, 2027 API Token Shutdown:** Uses first-party **Confidential OAuth (`client_credentials`)** by default with automatic in-memory token refresh (proactive refresh before `expires_in` plus single `401` retry). Legacy `--auth-mode api-token` remains available only as a deprecated fallback with loud warnings.
@@ -12,15 +19,24 @@ Built by [Oak Labs LLC](https://www.theoaklabs.com/zendeskpipe) as a signed Dock
 - **Bounded `<512 MB` RAM on 7 GB CI Runners:** Streams sequentially one stream at a time with monthly-partitioned Parquet/S3 output (`year=YYYY/month=MM/`), 5K-row Postgres `COPY` batches, 25K-row BigQuery Parquet staging loads, and 25K-row Snowflake Parquet `PUT`/`COPY`.
 
 ## 30-Second Security Verification
-Inspect every outbound HTTP host contacted during any run:
-```bash
-docker run --rm \
-  -e ZENDESK_SUBDOMAIN=yourcompany \
-  -e ZENDESK_CLIENT_ID="$ZENDESK_CLIENT_ID" \
-  -e ZENDESK_CLIENT_SECRET="$ZENDESK_CLIENT_SECRET" \
-  ghcr.io/theoaklabs/zendeskpipe:v1 doctor --log-http-hosts
-```
-Every request is locked strictly to `https://<subdomain>.zendesk.com`. License checks (`ZP1.*` Ed25519 keys) execute 100% offline with zero network calls.
+1. **Verify Signed Image Provenance & SBOM:**
+   ```bash
+   gh attestation verify oci://ghcr.io/theoaklabs/zendeskpipe:v1 --owner theoaklabs
+   ```
+2. **Audit Outbound Egress Live:**
+   Inspect every outbound HTTP host contacted during any run:
+   ```bash
+   docker run --rm \
+     -e ZENDESK_SUBDOMAIN=yourcompany \
+     -e ZENDESK_CLIENT_ID="$ZENDESK_CLIENT_ID" \
+     -e ZENDESK_CLIENT_SECRET="$ZENDESK_CLIENT_SECRET" \
+     ghcr.io/theoaklabs/zendeskpipe:v1 doctor --log-http-hosts
+   ```
+   Every request is locked strictly to `https://<subdomain>.zendesk.com`. License checks (`ZP1.*` Ed25519 keys) execute 100% offline with zero network calls.
+3. **Self-Build in 60 Seconds:** Prefer building inside your own registry?
+   ```bash
+   docker build -t internal/zendeskpipe https://github.com/theoaklabs/zendeskpipe.git#v1.0.0
+   ```
 
 ## Quick Start (Confidential OAuth -> Local Parquet)
 1. In Zendesk **Admin Center** -> **Apps and integrations** -> **APIs** -> **OAuth clients** -> **Add OAuth client**.
@@ -76,7 +92,13 @@ zendeskpipe sync --subdomain yourcompany --dest parquet --output-dir ./out --log
 | **Team** | `$249/mo` | `$2,390/yr` | `250,000` / run | `3` |
 | **Scale** | `$449/mo` | `$4,310/yr` | Unlimited | Unlimited |
 
-Get a license key at [theoaklabs.com/zendeskpipe](https://www.theoaklabs.com/zendeskpipe) or email `support@theoaklabs.com`.
+Get a license key at [theoaklabs.com/zendeskpipe#pricing](https://www.theoaklabs.com/zendeskpipe#pricing) or email `support@theoaklabs.com`.
+
+## Technical Guides
+
+- [Zendesk April 30, 2027 API Token Shutdown Guide](https://www.theoaklabs.com/zendeskpipe/api-token-deprecation)
+- [Zendesk Incremental Export OAuth Guide](https://www.theoaklabs.com/zendeskpipe/incremental-export-oauth)
+- [Fivetran Zendesk MAR & Explore 50K Alternative](https://www.theoaklabs.com/zendeskpipe/fivetran-zendesk-mar-alternative)
 
 ## License
 Source-available for inspection and audit under the Oak Labs LLC Source-Available License ([LICENSE](./LICENSE)).
