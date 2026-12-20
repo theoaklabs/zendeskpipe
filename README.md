@@ -92,7 +92,14 @@ zendeskpipe sync --subdomain yourcompany --dest parquet --output-dir ./out --log
 | **Team** | `$249/mo` | `$2,390/yr` | `250,000` / run | `3` |
 | **Scale** | `$449/mo` | `$4,310/yr` | Unlimited | Unlimited |
 
-Get a license key at [theoaklabs.com/zendeskpipe#pricing](https://www.theoaklabs.com/zendeskpipe#pricing) or email `support@theoaklabs.com`.
+Get a license key at [theoaklabs.com/zendeskpipe#pricing](https://www.theoaklabs.com/zendeskpipe#pricing) or email `support@theoaklabs.com`. Manage or cancel anytime via the [Stripe Customer Portal](https://billing.stripe.com/p/login/6oU3cpg0Sag2aIh5q82wU00).
+
+## What ZendeskPipe Doesn't Do (Honest Scope)
+
+- **Not a hosted SaaS connector or BI dashboard app:** Runs inside your own VPC or GitHub Actions runner and lands 10 normalized tables plus DuckDB-tested SQL views for your existing BI tool.
+- **Not a two-way write-back tool or Talk/Sell/Guide extractor:** Focused strictly on **Zendesk Support & SLA** analytics (tickets, metrics, metric events, field history, comments, users, organizations, groups, CSAT, and fields).
+- **Does not catch hard-purged GDPR right-to-be-forgotten tombstones:** Soft-deleted and Day-30 scrubbed tickets are preserved safely (`is_deleted` / `is_scrubbed`), while permanently hard-purged GDPR tickets emit no tombstone from Zendesk incremental exports and must be deleted in your warehouse or via `--full-refresh`.
+- **No brittle regex PII promises:** Privacy flags (`--exclude-comments`, `--exclude-free-text`, `--hash-user-pii`) operate deterministically at the API and field layer rather than guessing with regex.
 
 ## Technical Guides
 
