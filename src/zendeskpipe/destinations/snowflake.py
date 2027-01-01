@@ -54,6 +54,25 @@ def _check_sf_ref(ref: str) -> str:
     return ref
 
 
+def _sf_base_type(raw_type: str) -> str:
+    up = str(raw_type).upper().strip()
+    if up.startswith(("VARCHAR", "TEXT", "STRING", "CHAR")):
+        return "VARCHAR"
+    if up.startswith(("NUMBER", "INT", "BIGINT", "SMALLINT", "DECIMAL", "NUMERIC")):
+        return "NUMBER"
+    if up.startswith(("FLOAT", "DOUBLE", "REAL")):
+        return "FLOAT"
+    if up.startswith("BOOL"):
+        return "BOOLEAN"
+    if up == "DATE":
+        return "DATE"
+    if up.startswith("TIMESTAMP_TZ"):
+        return "TIMESTAMP_TZ"
+    if up.startswith("TIMESTAMP"):
+        return "TIMESTAMP"
+    return up
+
+
 def build_sf_merge_sql(
     target_table: str,
     staging_table: str,
@@ -61,6 +80,7 @@ def build_sf_merge_sql(
     col_names: list[str],
     pk: str,
     target_types: dict[str, str] | None = None,
+    source_types: dict[str, str] | None = None,
 ) -> str:
     """Build deterministic Snowflake MERGE preserving non-scrubbed data & intentional NULLs across chunks."""
     _check_sf_ref(target_table)
@@ -68,15 +88,23 @@ def build_sf_merge_sql(
     _check_ident(pk)
     safe_cols = [_check_ident(c) for c in col_names]
     tgt_map = {k.upper(): v.upper() for k, v in (target_types or {}).items()}
+    src_map = {k.upper(): v.upper() for k, v in (source_types or {}).items()}
 
     def _cast_expr(col: str, expr: str) -> str:
         uc = col.upper()
         t = tgt_map.get(uc)
         if not t or not col.startswith("cf_"):
             return expr
-        if t.startswith("VARCHAR") or t.startswith("TEXT") or t.startswith("STRING"):
+        tgt_base = _sf_base_type(t)
+        src_raw = src_map.get(uc)
+        src_base = _sf_base_type(src_raw) if src_raw else None
+        if src_base is not None and src_base == tgt_base:
+            return expr
+        if tgt_base == "VARCHAR":
             return f"TO_VARCHAR({expr})"
-        return f"TRY_CAST({expr} AS {t})"
+        if src_base == "VARCHAR":
+            return f"TRY_CAST({expr} AS {t})"
+        return f"TRY_CAST(TO_VARCHAR({expr}) AS {t})"
 
     update_clauses: list[str] = []
     for c in safe_cols:
@@ -364,6 +392,7 @@ class SnowflakeDestination:
             col_names,
             pk,
             target_types=self._target_types.get(target_fq),
+            source_types={f.name.upper(): _arrow_to_sf_type(f.type) for f in schema},
         )
         try:
             with self.conn.cursor() as cur:

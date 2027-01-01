@@ -131,26 +131,32 @@ class ParquetDestination:
                 except OSError:
                     pass
 
-        # Load staged rows per partition first so fallback/scrubbed rows can be routed back
-        # to existing partitions (preventing cross-partition PK duplicates).
-        incoming_by_part: dict[str, list[dict[str, Any]]] = {}
-        unified = base_schema
-        for pkey, stage_files in sorted(table_dirty.items()):
-            rows_part: list[dict[str, Any]] = []
+        # Load staged rows in global arrival order (chunk_seq encoded in stage filename suffix)
+        # so multi-partition fallback relocation never reverses chunk arrival order.
+        all_stage_entries: list[tuple[str, str, Path]] = []
+        for pkey, stage_files in table_dirty.items():
             for sf in stage_files:
-                chunk_tbl = pq.read_table(sf)
-                unified = (
-                    unify_arrow_schemas(unified, chunk_tbl.schema)
-                    if unified is not None
-                    else chunk_tbl.schema
-                )
-                rows_part.extend(chunk_tbl.to_pylist())
-                try:
-                    sf.unlink()
-                except OSError:
-                    pass
-            if rows_part:
-                incoming_by_part[pkey] = rows_part
+                seq_key = sf.stem.rsplit("_", 1)[-1]
+                all_stage_entries.append((seq_key, pkey, sf))
+        all_stage_entries.sort(key=lambda item: item[0])
+
+        incoming_by_part: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+        unified = base_schema
+        row_seq = 0
+        for _, pkey, sf in all_stage_entries:
+            chunk_tbl = pq.read_table(sf)
+            unified = (
+                unify_arrow_schemas(unified, chunk_tbl.schema)
+                if unified is not None
+                else chunk_tbl.schema
+            )
+            for row in chunk_tbl.to_pylist():
+                row_seq += 1
+                incoming_by_part.setdefault(pkey, []).append((row_seq, row))
+            try:
+                sf.unlink()
+            except OSError:
+                pass
 
         if not incoming_by_part:
             return
@@ -179,8 +185,8 @@ class ParquetDestination:
                 return r.get("created_at") is None
 
             fallback_pks: dict[Any, set[str]] = {}
-            for pkey, part_rows in incoming_by_part.items():
-                for row in part_rows:
+            for pkey, part_entries in incoming_by_part.items():
+                for _, row in part_entries:
                     rv = row.get(pk)
                     if rv is None:
                         continue
@@ -196,10 +202,10 @@ class ParquetDestination:
                 # 1. Relocate fallback rows ONLY when the same PK also arrived with a real primary
                 # timestamp in another partition this run (never let one fallback claim another).
                 incoming_pk_home: dict[Any, str] = {}
-                for pkey, part_rows in sorted(incoming_by_part.items()):
+                for pkey, part_entries in sorted(incoming_by_part.items()):
                     if pkey == "year=unknown/month=unknown":
                         continue
-                    for r in part_rows:
+                    for _, r in part_entries:
                         rk = r.get(pk)
                         if rk is None:
                             continue
@@ -213,17 +219,17 @@ class ParquetDestination:
                     src_pkeys = fallback_pks.pop(k, None)
                     if not src_pkeys:
                         continue
-                    relocated: list[dict[str, Any]] = []
+                    relocated: list[tuple[int, dict[str, Any]]] = []
                     for src_pkey in sorted(src_pkeys):
                         if src_pkey == home_pkey:
                             continue
-                        src_rows = incoming_by_part.get(src_pkey, [])
-                        kept_src: list[dict[str, Any]] = []
-                        for r in src_rows:
+                        src_entries = incoming_by_part.get(src_pkey, [])
+                        kept_src: list[tuple[int, dict[str, Any]]] = []
+                        for seq_r, r in src_entries:
                             if r.get(pk) == k:
-                                relocated.append(r)
+                                relocated.append((seq_r, r))
                             else:
-                                kept_src.append(r)
+                                kept_src.append((seq_r, r))
                         if kept_src:
                             incoming_by_part[src_pkey] = kept_src
                         else:
@@ -247,19 +253,19 @@ class ParquetDestination:
                         found = [k for k in (disk_pks & set(fallback_pks.keys()))]
                         if not found:
                             continue
-                        relocated_disk: list[dict[str, Any]] = []
+                        relocated_disk: list[tuple[int, dict[str, Any]]] = []
                         for k in found:
                             src_pkeys = fallback_pks.pop(k, set())
                             for src_pkey in sorted(src_pkeys):
                                 if src_pkey == existing_pkey:
                                     continue
-                                src_rows = incoming_by_part.get(src_pkey, [])
+                                src_entries = incoming_by_part.get(src_pkey, [])
                                 kept_src = []
-                                for r in src_rows:
+                                for seq_r, r in src_entries:
                                     if r.get(pk) == k:
-                                        relocated_disk.append(r)
+                                        relocated_disk.append((seq_r, r))
                                     else:
-                                        kept_src.append(r)
+                                        kept_src.append((seq_r, r))
                                 if kept_src:
                                     incoming_by_part[src_pkey] = kept_src
                                 else:
@@ -267,7 +273,7 @@ class ParquetDestination:
                         if relocated_disk:
                             incoming_by_part.setdefault(existing_pkey, []).extend(relocated_disk)
 
-        for pkey, part_rows in sorted(incoming_by_part.items()):
+        for pkey, part_entries in sorted(incoming_by_part.items()):
             target = self._target_file(table_name, pkey)
             existing_rows: list[dict[str, Any]] = []
             part_unified = unified
@@ -286,7 +292,7 @@ class ParquetDestination:
                 if k is not None:
                     merged_by_pk[k] = row
 
-            for row in part_rows:
+            for _, row in sorted(part_entries, key=lambda item: item[0]):
                 k = row.get(pk)
                 if k is None:
                     continue

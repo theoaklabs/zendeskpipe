@@ -192,6 +192,31 @@ def run_sync(
         isinstance(st, dict) and bool(st.get("after_cursor") or st.get("watermark_epoch"))
         for st in streams_map.values()
     )
+
+    if not config.full_refresh and has_active_checkpoints:
+        if persisted_tier == "free" and entitlements.tier != "free":
+            print(
+                f"[ZendeskPipe] Upgraded from Free Sandbox to '{entitlements.tier}': "
+                "resetting partial sandbox checkpoints for clean full backfill.",
+                file=sys.stderr,
+            )
+            state.reset_source(source_key)
+            source_entry = state.source_entry(source_key)
+            has_active_checkpoints = False
+            persisted_start = None
+            persisted_tier = None
+        elif (
+            config.since_days is not None
+            and isinstance(persisted_start, int)
+            and not isinstance(persisted_start, bool)
+        ):
+            requested_start = max(0, now_epoch - config.since_days * 86400)
+            if requested_start < persisted_start:
+                raise ValueError(
+                    "Cannot widen --since-days over an existing partial checkpoint without --full-refresh "
+                    "(existing stream cursors would skip older records). Pass --full-refresh to backfill the wider window."
+                )
+
     can_reuse_persisted = (
         not config.full_refresh
         and config.since_days is None
@@ -419,10 +444,12 @@ def run_sync(
             )
             dest.save_state(state)
     except ZendeskForbiddenError as exc:
+        if u_pages > 0:
+            raise
         skipped["users"] = f"HTTP 403 (plan/scope gated): {str(exc)[:120]}"
         _ensure_empty_table(dest, "users", u_schema)
     except ZendeskAPIError as exc:
-        if exc.status_code == 404:
+        if exc.status_code == 404 and u_pages == 0:
             skipped["users"] = "HTTP 404 (unavailable on plan)"
             _ensure_empty_table(dest, "users", u_schema)
         else:
@@ -480,10 +507,12 @@ def run_sync(
             )
             dest.save_state(state)
     except ZendeskForbiddenError as exc:
+        if o_pages > 0:
+            raise
         skipped["organizations"] = f"HTTP 403 (plan/scope gated): {str(exc)[:120]}"
         _ensure_empty_table(dest, "organizations", o_schema)
     except ZendeskAPIError as exc:
-        if exc.status_code == 404:
+        if exc.status_code == 404 and o_pages == 0:
             skipped["organizations"] = "HTTP 404 (unavailable on plan)"
             _ensure_empty_table(dest, "organizations", o_schema)
         else:
@@ -539,10 +568,12 @@ def run_sync(
             )
             dest.save_state(state)
     except ZendeskForbiddenError as exc:
+        if tme_pages > 0:
+            raise
         skipped["ticket_metric_events"] = f"HTTP 403 (plan/scope gated): {str(exc)[:120]}"
         _ensure_empty_table(dest, "ticket_metric_events", tme_schema)
     except ZendeskAPIError as exc:
-        if exc.status_code == 404:
+        if exc.status_code == 404 and tme_pages == 0:
             skipped["ticket_metric_events"] = "HTTP 404 (unavailable on plan)"
             _ensure_empty_table(dest, "ticket_metric_events", tme_schema)
         else:
@@ -616,12 +647,14 @@ def run_sync(
             )
             dest.save_state(state)
     except ZendeskForbiddenError as exc:
+        if te_pages > 0:
+            raise
         skipped["ticket_events"] = f"HTTP 403 (plan/scope gated): {str(exc)[:120]}"
         _ensure_empty_table(dest, "ticket_field_history", hist_schema)
         if not effective_exclude_comments:
             _ensure_empty_table(dest, "ticket_comments", cmt_schema)
     except ZendeskAPIError as exc:
-        if exc.status_code == 404:
+        if exc.status_code == 404 and te_pages == 0:
             skipped["ticket_events"] = "HTTP 404 (unavailable on plan)"
             _ensure_empty_table(dest, "ticket_field_history", hist_schema)
             if not effective_exclude_comments:
@@ -694,12 +727,21 @@ def run_sync(
                 sr_entry.pop("lookback_cursor_epoch", None)
             elif sr_high is not None:
                 sr_entry["lookback_cursor_epoch"] = int(sr_high)
+            else:
+                eff_sr_start = (
+                    max(0, int(sr_start) - 7 * 86400)
+                    if (sr_apply_lookback and sr_start > 0)
+                    else max(0, int(sr_start))
+                )
+                sr_entry["lookback_cursor_epoch"] = eff_sr_start
             dest.save_state(state)
     except ZendeskForbiddenError as exc:
+        if sr_pages > 0:
+            raise
         skipped["satisfaction_ratings"] = f"HTTP 403 (plan/scope gated): {str(exc)[:120]}"
         _ensure_empty_table(dest, "satisfaction_ratings", sr_schema)
     except ZendeskAPIError as exc:
-        if exc.status_code == 404:
+        if exc.status_code == 404 and sr_pages == 0:
             skipped["satisfaction_ratings"] = "HTTP 404 (unavailable on plan)"
             _ensure_empty_table(dest, "satisfaction_ratings", sr_schema)
         else:

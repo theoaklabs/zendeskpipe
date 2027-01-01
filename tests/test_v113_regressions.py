@@ -134,13 +134,22 @@ def test_explicit_since_days_overrides_persisted_partial_start(tmp_path: Path):
     entry = state.source_entry(sk)
     entry["initial_start_epoch"] = int(time.time()) - 7 * 86400
     entry["initial_start_tier"] = "starter"
-    state.set_cursor_stream(sk, "tickets", "CUR1", completed=True, rows_last_run=10)
     dest.save_state(state)
 
+    # With NO active stream checkpoints, explicit --since-days 90 cleanly overrides stale initial_start_epoch
     c = _ClientStub()
     run_sync(c, dest, _ent("starter", 50_000), SyncConfig(dest_name="parquet", since_days=90))
     expected_90d = int(time.time()) - 90 * 86400
     assert abs(c.start_times["users"][0] - expected_90d) < 120
+
+    # With an active 7d stream cursor, widening to --since-days 90 refuses split-brain and requires --full-refresh
+    entry2 = state.source_entry(sk)
+    entry2["initial_start_epoch"] = int(time.time()) - 7 * 86400
+    entry2["initial_start_tier"] = "starter"
+    state.set_cursor_stream(sk, "tickets", "CUR1", completed=True, rows_last_run=10)
+    dest.save_state(state)
+    with pytest.raises(ValueError, match="Cannot widen --since-days"):
+        run_sync(_ClientStub(), dest, _ent("starter", 50_000), SyncConfig(dest_name="parquet", since_days=90))
     dest.close()
 
 

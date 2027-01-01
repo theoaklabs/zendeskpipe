@@ -142,6 +142,8 @@ def verify_license_key(
         payload = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
     except Exception as exc:
         raise LicenseError("License payload is not valid UTF-8 JSON.") from exc
+    if not isinstance(payload, dict):
+        raise LicenseError("License payload must be a JSON object.")
 
     tier = str(payload.get("tier") or "").lower()
     if tier not in {"starter", "team", "scale"}:
