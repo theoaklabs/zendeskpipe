@@ -32,6 +32,16 @@ table_counts AS (
     UNION ALL
     SELECT 'groups' AS table_name, COUNT(*) AS row_count
     FROM read_parquet('./out/groups/**/*.parquet', union_by_name = true)
+    UNION ALL
+    SELECT 'ticket_fields' AS table_name, COUNT(*) AS row_count
+    FROM read_parquet('./out/ticket_fields/**/*.parquet', union_by_name = true)
+    UNION ALL
+    SELECT 'satisfaction_ratings' AS table_name, COUNT(*) AS row_count
+    FROM read_parquet('./out/satisfaction_ratings/**/*.parquet', union_by_name = true)
+    -- Optional (omitted when --exclude-comments or --exclude-free-text is enabled):
+    -- UNION ALL
+    -- SELECT 'ticket_comments' AS table_name, COUNT(*) AS row_count
+    -- FROM read_parquet('./out/ticket_comments/**/*.parquet', union_by_name = true)
 )
 SELECT
     'mar_table_rows' AS record_type,

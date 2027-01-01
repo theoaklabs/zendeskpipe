@@ -184,7 +184,7 @@ class SnowflakeDestination:
             )
 
     def _ensure_table(self, table_fq: str, schema: pa.Schema, *, is_temp: bool = False) -> None:
-        pk = TABLE_PRIMARY_KEYS.get(table_fq.lower())
+        pk = TABLE_PRIMARY_KEYS.get(table_fq.split(".")[-1].lower())
         col_defs = []
         for f in schema:
             sf_type = _arrow_to_sf_type(f.type)

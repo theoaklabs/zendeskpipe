@@ -164,7 +164,7 @@ def verify_license_key(
     max_subs_raw = payload.get("max_subdomains")
     if "max_subdomains" in payload and max_subs_raw is None:
         max_subs: int | None = None
-    elif isinstance(max_subs_raw, int) and max_subs_raw > 0:
+    elif isinstance(max_subs_raw, int) and not isinstance(max_subs_raw, bool) and max_subs_raw > 0:
         max_subs = max_subs_raw
     else:
         max_subs = cfg["max_subdomains"]  # type: ignore[assignment]

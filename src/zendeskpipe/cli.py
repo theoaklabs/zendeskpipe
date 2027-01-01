@@ -41,20 +41,21 @@ def _build_client(
 
 def _auth_options(fn):
     opts = [
-        click.option("--subdomain", envvar="ZENDESK_SUBDOMAIN", required=True, help="Zendesk subdomain or URL."),
+        click.option("--subdomain", envvar="ZENDESK_SUBDOMAIN", show_envvar=True, required=True, help="Zendesk subdomain or URL."),
         click.option(
             "--auth-mode",
             envvar="ZENDESK_AUTH_MODE",
+            show_envvar=True,
             type=click.Choice(["oauth", "api-token"], case_sensitive=False),
             default="oauth",
             show_default=True,
             help="Confidential OAuth client_credentials (recommended) or legacy api-token.",
         ),
-        click.option("--client-id", envvar="ZENDESK_CLIENT_ID", default=None, help="OAuth client identifier."),
-        click.option("--client-secret", envvar="ZENDESK_CLIENT_SECRET", default=None, help="OAuth client secret."),
-        click.option("--oauth-scope", envvar="ZENDESK_OAUTH_SCOPE", default="read", show_default=True),
-        click.option("--email", envvar="ZENDESK_EMAIL", default=None, help="Legacy Zendesk email (api-token mode)."),
-        click.option("--api-token", envvar="ZENDESK_API_TOKEN", default=None, help="Legacy API token (dies Apr 30, 2027)."),
+        click.option("--client-id", envvar="ZENDESK_CLIENT_ID", show_envvar=True, default=None, help="OAuth client identifier."),
+        click.option("--client-secret", envvar="ZENDESK_CLIENT_SECRET", show_envvar=True, default=None, help="OAuth client secret."),
+        click.option("--oauth-scope", envvar="ZENDESK_OAUTH_SCOPE", show_envvar=True, default="read", show_default=True, help="OAuth scope requested during token exchange."),
+        click.option("--email", envvar="ZENDESK_EMAIL", show_envvar=True, default=None, help="Legacy Zendesk email (api-token mode)."),
+        click.option("--api-token", envvar="ZENDESK_API_TOKEN", show_envvar=True, default=None, help="Legacy API token (dies Apr 30, 2027)."),
         click.option("--log-http-hosts", is_flag=True, default=False, help="Emit unique HTTP hosts contacted."),
     ]
     for opt in reversed(opts):
@@ -82,33 +83,34 @@ def main() -> None:
     type=click.Choice(["parquet", "s3", "postgres", "bigquery", "snowflake"], case_sensitive=False),
     default="parquet",
     show_default=True,
+    help="Target destination for synced tables.",
 )
-@click.option("--output-dir", type=click.Path(path_type=Path), default=Path("./out"), show_default=True)
-@click.option("--s3-uri", envvar="ZENDESKPIPE_S3_URI", default=None)
-@click.option("--s3-endpoint-url", envvar="S3_ENDPOINT_URL", default=None)
-@click.option("--aws-region", envvar="AWS_REGION", default=None)
-@click.option("--postgres-dsn", envvar="POSTGRES_DSN", default=None)
-@click.option("--pg-schema", envvar="PG_SCHEMA", default="zendesk", show_default=True)
-@click.option("--bq-project", envvar="BQ_PROJECT", default=None)
-@click.option("--bq-dataset", envvar="BQ_DATASET", default="zendeskpipe", show_default=True)
-@click.option("--bq-location", envvar="BQ_LOCATION", default=None)
-@click.option("--sf-account", envvar="SNOWFLAKE_ACCOUNT", default=None)
-@click.option("--sf-user", envvar="SNOWFLAKE_USER", default=None)
-@click.option("--sf-database", envvar="SNOWFLAKE_DATABASE", default=None)
-@click.option("--sf-schema", envvar="SNOWFLAKE_SCHEMA", default="PUBLIC", show_default=True)
-@click.option("--sf-warehouse", envvar="SNOWFLAKE_WAREHOUSE", default=None)
-@click.option("--sf-role", envvar="SNOWFLAKE_ROLE", default=None)
+@click.option("--output-dir", type=click.Path(path_type=Path), default=Path("./out"), show_default=True, help="Local directory for --dest parquet output and state file.")
+@click.option("--s3-uri", envvar="ZENDESKPIPE_S3_URI", show_envvar=True, default=None, help="Target S3/R2 prefix URI (e.g. s3://bucket/prefix).")
+@click.option("--s3-endpoint-url", envvar="S3_ENDPOINT_URL", show_envvar=True, default=None, help="Custom S3-compatible endpoint (Cloudflare R2, MinIO).")
+@click.option("--aws-region", envvar="AWS_REGION", show_envvar=True, default=None, help="AWS region for S3 destination.")
+@click.option("--postgres-dsn", envvar="POSTGRES_DSN", show_envvar=True, default=None, help="PostgreSQL connection DSN.")
+@click.option("--pg-schema", envvar="PG_SCHEMA", show_envvar=True, default="zendesk", show_default=True, help="Target PostgreSQL schema.")
+@click.option("--bq-project", envvar="BQ_PROJECT", show_envvar=True, default=None, help="Google Cloud project ID for BigQuery.")
+@click.option("--bq-dataset", envvar="BQ_DATASET", show_envvar=True, default="zendeskpipe", show_default=True, help="Target BigQuery dataset.")
+@click.option("--bq-location", envvar="BQ_LOCATION", show_envvar=True, default=None, help="BigQuery dataset location (e.g. US, EU).")
+@click.option("--sf-account", envvar="SNOWFLAKE_ACCOUNT", show_envvar=True, default=None, help="Snowflake account identifier.")
+@click.option("--sf-user", envvar="SNOWFLAKE_USER", show_envvar=True, default=None, help="Snowflake username.")
+@click.option("--sf-database", envvar="SNOWFLAKE_DATABASE", show_envvar=True, default=None, help="Target Snowflake database.")
+@click.option("--sf-schema", envvar="SNOWFLAKE_SCHEMA", show_envvar=True, default="PUBLIC", show_default=True, help="Target Snowflake schema.")
+@click.option("--sf-warehouse", envvar="SNOWFLAKE_WAREHOUSE", show_envvar=True, default=None, help="Snowflake compute warehouse.")
+@click.option("--sf-role", envvar="SNOWFLAKE_ROLE", show_envvar=True, default=None, help="Optional Snowflake role.")
 @click.option("--since-days", type=int, default=None, help="Initial lookback window in days.")
 @click.option("--full-refresh", is_flag=True, default=False, help="Reset stream checkpoints and re-sync.")
 @click.option("--exclude-comments", is_flag=True, default=False, help="Skip fetching/storing ticket_comments.")
 @click.option("--exclude-free-text", is_flag=True, default=False, help="Null free-text fields and skip comments.")
 @click.option("--hash-user-pii", is_flag=True, default=False, help="Salted SHA-256 hash users.email/phone/name.")
 @click.option("--include-raw-custom-fields", is_flag=True, default=False, help="Emit companion cf_*_raw columns.")
-@click.option("--max-custom-field-columns", type=int, default=150, show_default=True)
-@click.option("--partition-by-month/--no-partition-by-month", default=True, show_default=True)
+@click.option("--max-custom-field-columns", type=int, default=150, show_default=True, help="Max flattened cf_* columns (overflow kept in JSON).")
+@click.option("--partition-by-month/--no-partition-by-month", default=True, show_default=True, help="Partition large Parquet/S3 tables by year=YYYY/month=MM/.")
 @click.option("--max-runtime-minutes", type=float, default=None, help="Graceful budget stop (exit code 3).")
-@click.option("--license-key", envvar="ZENDESKPIPE_LICENSE_KEY", default=None)
-@click.option("--json-output", is_flag=True, default=False)
+@click.option("--license-key", envvar="ZENDESKPIPE_LICENSE_KEY", show_envvar=True, default=None, help="Offline Ed25519 ZP1 license key.")
+@click.option("--json-output", is_flag=True, default=False, help="Print machine-readable JSON summary.")
 def cmd_sync(
     subdomain: str,
     auth_mode: str,
@@ -217,6 +219,14 @@ def cmd_sync(
             subdomain, auth_mode.lower(), client_id, client_secret, oauth_scope, email, api_token
         ) as client:
             result = run_sync(client, destination, entitlements, cfg)
+    except PermissionError as exc:
+        click.echo(
+            f"Permission denied writing to '{output_dir}'. If running in Docker, pass "
+            '--user "$(id -u):$(id -g)" (or make the host directory writable by uid 999). '
+            f"Details: {exc}",
+            err=True,
+        )
+        sys.exit(1)
     except (LicenseError, ZendeskAPIError, ValueError) as exc:
         click.echo(f"Error: {exc}", err=True)
         sys.exit(1)
@@ -252,14 +262,15 @@ def cmd_sync(
 
 @main.command("audit")
 @_auth_options
-@click.option("--days", type=int, default=30, show_default=True)
+@click.option("--days", type=int, default=30, show_default=True, help="Lookback window in days for active ticket counts.")
 @click.option(
     "--support-type-scope",
     type=click.Choice(["all", "agent", "ai_agent"], case_sensitive=False),
     default="all",
     show_default=True,
+    help="Ticket scope for 24h event sampling.",
 )
-@click.option("--json-output", is_flag=True, default=False)
+@click.option("--json-output", is_flag=True, default=False, help="Print machine-readable JSON report.")
 def cmd_audit(
     subdomain: str,
     auth_mode: str,
@@ -434,18 +445,18 @@ def _run_check_license(license_key: str | None, subdomain: str | None, json_outp
 
 
 @main.command("check-license")
-@click.option("--license-key", envvar="ZENDESKPIPE_LICENSE_KEY", default=None)
-@click.option("--subdomain", envvar="ZENDESK_SUBDOMAIN", default=None)
-@click.option("--json-output", is_flag=True, default=False)
+@click.option("--license-key", envvar="ZENDESKPIPE_LICENSE_KEY", show_envvar=True, default=None, help="Offline Ed25519 ZP1 license key.")
+@click.option("--subdomain", envvar="ZENDESK_SUBDOMAIN", show_envvar=True, default=None, help="Optional Zendesk subdomain to verify binding.")
+@click.option("--json-output", is_flag=True, default=False, help="Print machine-readable JSON summary.")
 def cmd_check_license(license_key: str | None, subdomain: str | None, json_output: bool) -> None:
     """Offline Ed25519 verification of a ZP1 license key (zero network calls)."""
     _run_check_license(license_key, subdomain, json_output)
 
 
 @main.command("license-info")
-@click.option("--license-key", envvar="ZENDESKPIPE_LICENSE_KEY", default=None)
-@click.option("--subdomain", envvar="ZENDESK_SUBDOMAIN", default=None)
-@click.option("--json-output", is_flag=True, default=False)
+@click.option("--license-key", envvar="ZENDESKPIPE_LICENSE_KEY", show_envvar=True, default=None, help="Offline Ed25519 ZP1 license key.")
+@click.option("--subdomain", envvar="ZENDESK_SUBDOMAIN", show_envvar=True, default=None, help="Optional Zendesk subdomain to verify binding.")
+@click.option("--json-output", is_flag=True, default=False, help="Print machine-readable JSON summary.")
 def cmd_license_info(license_key: str | None, subdomain: str | None, json_output: bool) -> None:
     """Alias for `zendeskpipe check-license`."""
     _run_check_license(license_key, subdomain, json_output)

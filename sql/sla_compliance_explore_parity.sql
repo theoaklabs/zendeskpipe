@@ -25,7 +25,12 @@ SELECT
         / NULLIF(SUM(CASE WHEN m.sla_state IN ('achieved', 'breached_fulfilled') THEN 1 ELSE 0 END), 0),
         2
     ) AS achievement_pct,
+    ROUND(
+        AVG(CASE WHEN COALESCE(m.sla_business_hours, TRUE) THEN m.business_minutes ELSE m.calendar_minutes END),
+        1
+    ) AS avg_elapsed_minutes,
     ROUND(AVG(m.business_minutes), 1) AS avg_business_minutes,
+    ROUND(AVG(m.calendar_minutes), 1) AS avg_calendar_minutes,
     ROUND(AVG(m.sla_target_minutes), 1) AS avg_target_minutes
 FROM ticket_sla_metrics m
 JOIN tickets t ON t.ticket_id = m.ticket_id

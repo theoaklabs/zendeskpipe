@@ -1,12 +1,12 @@
--- CSAT % (good / (good + bad)), response rate, and top negative drivers by group and organization.
--- Gracefully returns 0 rows when satisfaction_ratings Parquet directory is empty/not synced.
+-- CSAT % (good / (good + bad)) and response rate by group and organization.
+-- Works cleanly on 0-row satisfaction_ratings Parquet output (returns 0 rows).
 
 WITH ratings AS (
     SELECT *
     FROM read_parquet('./out/satisfaction_ratings/**/*.parquet', union_by_name = true)
 ),
 tickets AS (
-    SELECT ticket_id, group_id, organization_id, tags_json
+    SELECT ticket_id, group_id, organization_id
     FROM read_parquet('./out/tickets/**/*.parquet', union_by_name = true)
     WHERE NOT COALESCE(is_deleted, FALSE)
 ),

@@ -9,12 +9,12 @@ from zendeskpipe.zendesk_client import ZendeskAPIError, ZendeskClient
 
 
 def estimate_fivetran_monthly_usd(monthly_mar: int) -> float:
-    """Estimate Fivetran Standard monthly spend ($0 <=500K total account MAR, ~$0.50/1K up to 5M)."""
-    if monthly_mar <= 500_000:
+    """Estimate paid per-connection Fivetran Standard MAR ($5/mo min; Free plan covers <=500K account-wide)."""
+    if monthly_mar <= 0:
         return 0.0
     first_tier = min(monthly_mar, 5_000_000) / 1_000.0 * 0.50
     overage = max(0, monthly_mar - 5_000_000) / 1_000.0 * 0.35
-    return round(first_tier + overage, 2)
+    return round(max(5.0, first_tier + overage), 2)
 
 
 def recommend_tier(active_tickets_30d: int) -> tuple[str, str]:
@@ -102,7 +102,7 @@ def run_audit(
         + est_comments_mar
         + est_metric_events_mar
         + min(total_users, active_tickets * 2)
-        + min(total_orgs, max(10, total_orgs))
+        + total_orgs
     )
 
     fivetran_est = estimate_fivetran_monthly_usd(est_monthly_mar)
@@ -135,7 +135,7 @@ def run_audit(
             "total_estimated_mar": est_monthly_mar,
         },
         "fivetran_standard_estimate_usd": fivetran_est,
-        "fivetran_note": "Fivetran Free covers up to 500K total account MAR across all connectors.",
+        "fivetran_note": "Paid Fivetran plans bill MAR per connection (no pooling, $5/mo minimum); Fivetran Free covers <=500K total account MAR.",
         "zendesk_explore_50k_cap": "EXCEEDED" if explore_cap_exceeded else "OK",
         "recommended_tier": rec_tier,
         "recommended_price": rec_price,

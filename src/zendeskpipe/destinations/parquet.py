@@ -167,5 +167,13 @@ class ParquetDestination:
             final_tbl = rows_to_typed_table(ordered_rows, unified)
             atomic_write_parquet(target, final_tbl)
 
+    def ensure_empty_table(self, table_name: str, schema: pa.Schema) -> None:
+        """Write a 0-row typed Parquet file when a stream completes cleanly with no rows."""
+        table_dir = self.output_dir / table_name
+        if table_dir.exists() and any(table_dir.rglob("*.parquet")):
+            return
+        empty_tbl = rows_to_typed_table([], schema)
+        atomic_write_parquet(self._target_file(table_name, ""), empty_tbl)
+
     def close(self) -> None:
         shutil.rmtree(self._stage_root, ignore_errors=True)

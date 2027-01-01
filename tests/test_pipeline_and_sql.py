@@ -169,7 +169,6 @@ def test_pipeline_free_sandbox_cap_and_duckdb_sql_starter_pack(tmp_path: Path):
     dest.close()
 
     assert res.exit_code == 0
-    assert "sla_policies" in res.skipped_streams
     assert res.effective_since_days == 30
     assert res.contacted_hosts == ["acme.zendesk.com"]
 

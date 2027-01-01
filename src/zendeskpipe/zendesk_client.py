@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import random
 import sys
 import threading
@@ -102,7 +103,9 @@ def _parse_iso_to_epoch(raw: Any) -> int | None:
 def _parse_retry_after(header_value: str | None, attempt: int) -> float:
     if header_value:
         try:
-            return max(0.5, float(header_value.strip()))
+            parsed = float(header_value.strip())
+            if math.isfinite(parsed):
+                return min(300.0, max(0.5, parsed))
         except ValueError:
             pass
     return min(60.0, float(2**attempt)) + random.uniform(0.0, 0.5)
@@ -255,7 +258,13 @@ class ZendeskClient:
                 f"OAuth token request failed (HTTP {resp.status_code}): {resp.text[:300]}",
                 status_code=resp.status_code,
             )
-        payload = resp.json() if resp.content else {}
+        try:
+            payload = resp.json() if resp.content else {}
+        except ValueError as exc:
+            raise ZendeskAuthError(
+                "OAuth token response was not valid JSON.",
+                status_code=200,
+            ) from exc
         token = payload.get("access_token") or payload.get("token")
         if not token or not isinstance(token, str):
             raise ZendeskAuthError(
@@ -342,7 +351,16 @@ class ZendeskClient:
                             self._sleep(2.0)
                     except ValueError:
                         pass
-                payload = resp.json() if resp.content else {}
+                try:
+                    payload = resp.json() if resp.content else {}
+                except ValueError as exc:
+                    if attempt >= self.max_retries:
+                        raise ZendeskAPIError(
+                            f"Zendesk returned invalid JSON on {safe_url}: {exc}",
+                            status_code=200,
+                        ) from exc
+                    self._sleep(_parse_retry_after(None, attempt))
+                    continue
                 return payload, resp.headers
 
             if resp.status_code == 401:
@@ -585,7 +603,9 @@ class ZendeskClient:
 
             stop = False
             next_url: str | None = None
-            if eos or count == 0 or not next_page_str or end_time is None or hit_cap:
+            if eos or not next_page_str or end_time is None or hit_cap:
+                stop = True
+            elif count == 0 and (end_time >= run_cutoff or end_time <= cur_start or next_page_str in seen_urls):
                 stop = True
             elif end_time >= run_cutoff and count < 1000:
                 stop = True

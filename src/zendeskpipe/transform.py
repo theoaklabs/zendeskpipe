@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
+import sys
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from typing import Any
@@ -26,13 +28,29 @@ def strip_nul(val: Any) -> Any:
     return val
 
 
+def strip_nul_recursive(val: Any) -> Any:
+    """Recursively remove NUL bytes from nested dicts, lists, and strings."""
+    if isinstance(val, str):
+        return val.replace("\x00", "") if "\x00" in val else val
+    if isinstance(val, dict):
+        return {strip_nul_recursive(k): strip_nul_recursive(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [strip_nul_recursive(item) for item in val]
+    return val
+
+
 def parse_timestamp(raw: Any) -> datetime | None:
-    if raw is None or raw == "":
+    if raw is None or raw == "" or isinstance(raw, bool):
         return None
     if isinstance(raw, datetime):
         return raw.astimezone(timezone.utc) if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
     if isinstance(raw, (int, float)):
-        return datetime.fromtimestamp(raw, tz=timezone.utc)
+        if isinstance(raw, float) and not math.isfinite(raw):
+            return None
+        try:
+            return datetime.fromtimestamp(raw, tz=timezone.utc)
+        except (ValueError, OSError, OverflowError):
+            return None
     if isinstance(raw, str):
         try:
             dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
@@ -222,7 +240,15 @@ class FieldCatalog:
                 custom_candidates.append(meta)
 
         custom_candidates.sort(key=lambda m: (0 if m.is_active else 1, m.position, m.field_id))
-        selected = custom_candidates[: max(0, max_columns)]
+        cap = max(0, max_columns)
+        if len(custom_candidates) > cap:
+            overflow = len(custom_candidates) - cap
+            print(
+                f"[ZendeskPipe] WARNING: {len(custom_candidates)} custom ticket fields found; "
+                f"flattening top {cap} into cf_* columns. Remaining {overflow} field(s) remain in custom_fields_json.",
+                file=sys.stderr,
+            )
+        selected = custom_candidates[:cap]
 
         col_specs: list[tuple[str, pa.DataType]] = []
         raw_cols: list[str] = []
@@ -518,7 +544,9 @@ def transform_ticket(
     for entry in raw.get("custom_fields") or []:
         if not isinstance(entry, dict) or entry.get("id") is None:
             continue
-        fid = int(entry["id"])
+        fid = parse_int(entry.get("id"))
+        if fid is None:
+            continue
         fid_key = str(fid)
         val = entry.get("value")
         meta = field_catalog.by_id.get(fid)
@@ -526,8 +554,11 @@ def transform_ticket(
             continue
 
         if meta is None:
+            if exclude_free_text:
+                continue
             if val is not None:
-                cf_json_map[fid_key] = {"title": fid_key, "type": "unknown", "raw": strip_nul(val), "label": strip_nul(val)}
+                clean_val = strip_nul_recursive(val)
+                cf_json_map[fid_key] = {"title": fid_key, "type": "unknown", "raw": clean_val, "label": clean_val}
             continue
 
         label: Any = val
@@ -542,8 +573,8 @@ def transform_ticket(
             cf_json_map[fid_key] = {
                 "title": meta.title,
                 "type": meta.field_type,
-                "raw": strip_nul(val) if isinstance(val, str) else val,
-                "label": label,
+                "raw": strip_nul_recursive(val),
+                "label": strip_nul_recursive(label),
             }
 
         if meta.column_name in cf_selected_names:
@@ -638,8 +669,12 @@ def transform_metric_set(raw: dict[str, Any], *, synced_at: datetime) -> dict[st
 
 
 def transform_ticket_metric_event(raw: dict[str, Any], *, synced_at: datetime) -> dict[str, Any]:
-    sla = raw.get("sla") if isinstance(raw.get("sla"), dict) else {}
-    policy = sla.get("policy") if isinstance(sla.get("policy"), dict) else {}
+    sla = (
+        raw.get("sla")
+        if isinstance(raw.get("sla"), dict)
+        else (raw.get("group_sla") if isinstance(raw.get("group_sla"), dict) else {})
+    )
+    policy = sla.get("policy") if isinstance(sla.get("policy"), dict) else sla
     status_obj = raw.get("status") if isinstance(raw.get("status"), dict) else {}
     return {
         "event_id": parse_int(raw.get("id")),
@@ -701,10 +736,11 @@ def transform_ticket_event(
                 if exclude_free_text and (
                     field_name in FREE_TEXT_HISTORY_FIELDS
                     or field_name in field_catalog.free_text_field_ids
+                    or (fid is not None and meta is None)
                 ):
                     new_val: str | None = None
                 elif isinstance(val, (list, dict)):
-                    new_val = strip_nul(json.dumps(val, sort_keys=True))
+                    new_val = json.dumps(strip_nul_recursive(val), sort_keys=True)
                 elif val is None:
                     new_val = None
                 else:
@@ -808,7 +844,7 @@ def transform_organization(
         "shared_tickets": parse_bool(raw.get("shared_tickets")),
         "shared_comments": parse_bool(raw.get("shared_comments")),
         "tags_json": json.dumps(tags),
-        "organization_fields_json": json.dumps(org_fields, sort_keys=True),
+        "organization_fields_json": "{}" if exclude_free_text else json.dumps(strip_nul_recursive(org_fields), sort_keys=True),
         "created_at": parse_timestamp(raw.get("created_at")),
         "updated_at": parse_timestamp(raw.get("updated_at")),
         "synced_at": synced_at,
@@ -843,7 +879,7 @@ def transform_satisfaction_rating(
         "requester_id": parse_int(raw.get("requester_id")),
         "score": strip_nul(raw.get("score")),
         "comment": None if exclude_free_text else strip_nul(raw.get("comment")),
-        "reason": strip_nul(raw.get("reason")),
+        "reason": None if exclude_free_text else strip_nul(raw.get("reason")),
         "reason_id": parse_int(raw.get("reason_id")),
         "created_at": parse_timestamp(raw.get("created_at")),
         "updated_at": parse_timestamp(raw.get("updated_at")),
@@ -868,7 +904,7 @@ def transform_ticket_field(
         "is_active": parse_bool(raw.get("active")),
         "is_required": parse_bool(raw.get("required")),
         "is_custom": meta.is_custom if meta else False,
-        "options_json": json.dumps(options, sort_keys=True),
+        "options_json": json.dumps(strip_nul_recursive(options), sort_keys=True),
         "created_at": parse_timestamp(raw.get("created_at")),
         "updated_at": parse_timestamp(raw.get("updated_at")),
         "synced_at": synced_at,

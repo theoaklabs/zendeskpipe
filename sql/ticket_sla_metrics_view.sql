@@ -68,7 +68,6 @@ lifecycle_agg AS (
         MIN(CASE WHEN event_type = 'breach' THEN event_time END) AS breached_at,
         MAX(CASE WHEN event_type = 'fulfill' THEN event_time END) AS fulfilled_at,
         MAX(CASE WHEN event_type = 'breach' THEN 1 ELSE 0 END) = 1 AS is_breached,
-        MAX(CASE WHEN event_type = 'fulfill' THEN 1 ELSE 0 END) = 1 AS is_fulfilled,
         MAX(event_time) AS last_event_at
     FROM events
     GROUP BY ticket_id, metric, instance_id
@@ -85,15 +84,15 @@ SELECT
     a.activated_at,
     a.last_paused_at,
     a.breached_at,
-    a.fulfilled_at,
+    CASE WHEN l.last_lifecycle_event = 'fulfill' THEN a.fulfilled_at ELSE NULL END AS fulfilled_at,
     a.is_breached,
-    a.is_fulfilled,
-    (l.last_lifecycle_event = 'pause') AS is_paused,
-    (NOT a.is_fulfilled AND a.activated_at IS NOT NULL) AS is_in_flight,
+    COALESCE(l.last_lifecycle_event = 'fulfill', FALSE) AS is_fulfilled,
+    COALESCE(l.last_lifecycle_event = 'pause', FALSE) AS is_paused,
+    (NOT COALESCE(l.last_lifecycle_event = 'fulfill', FALSE) AND a.activated_at IS NOT NULL) AS is_in_flight,
     CASE
-        WHEN a.is_fulfilled AND a.is_breached THEN 'breached_fulfilled'
-        WHEN a.is_fulfilled AND NOT a.is_breached THEN 'achieved'
-        WHEN NOT a.is_fulfilled AND a.is_breached THEN 'breached_in_flight'
+        WHEN COALESCE(l.last_lifecycle_event = 'fulfill', FALSE) AND a.is_breached THEN 'breached_fulfilled'
+        WHEN COALESCE(l.last_lifecycle_event = 'fulfill', FALSE) AND NOT a.is_breached THEN 'achieved'
+        WHEN NOT COALESCE(l.last_lifecycle_event = 'fulfill', FALSE) AND a.is_breached THEN 'breached_in_flight'
         WHEN l.last_lifecycle_event = 'pause' THEN 'paused'
         WHEN a.activated_at IS NOT NULL THEN 'active'
         ELSE 'unmeasured'

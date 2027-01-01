@@ -15,6 +15,7 @@ from zendeskpipe.state import SyncState, enforce_and_record_subdomain
 from zendeskpipe.transform import (
     FieldCatalog,
     build_table_schema,
+    parse_int,
     transform_group,
     transform_metric_set,
     transform_organization,
@@ -114,6 +115,12 @@ def _flush_buffer(
     buf.clear()
 
 
+def _ensure_empty_table(dest: SyncDestination, table_name: str, schema: Any) -> None:
+    ensure_fn = getattr(dest, "ensure_empty_table", None)
+    if callable(ensure_fn):
+        ensure_fn(table_name, schema)
+
+
 def run_sync(
     client: ZendeskClient,
     dest: SyncDestination,
@@ -181,6 +188,7 @@ def run_sync(
     tf_rows = [transform_ticket_field(f, field_catalog, synced_at=synced_at) for f in raw_fields]
     _flush_buffer(dest, "ticket_fields", tf_rows, tf_schema, counts)
     dest.flush_stream("ticket_fields")
+    _ensure_empty_table(dest, "ticket_fields", tf_schema)
     dest.save_state(state)
 
     raw_groups = client.fetch_groups()
@@ -188,16 +196,7 @@ def run_sync(
     grp_rows = [transform_group(g, synced_at=synced_at) for g in raw_groups]
     _flush_buffer(dest, "groups", grp_rows, grp_schema, counts)
     dest.flush_stream("groups")
-
-    try:
-        client.fetch_sla_policies()
-    except ZendeskForbiddenError as exc:
-        skipped["sla_policies"] = f"HTTP 403 (plan/scope gated): {str(exc)[:120]}"
-    except ZendeskAPIError as exc:
-        if exc.status_code == 404:
-            skipped["sla_policies"] = "HTTP 404 (unavailable on plan)"
-        else:
-            raise
+    _ensure_empty_table(dest, "groups", grp_schema)
 
     # 2. Tickets + sideloaded metric_sets (cursor incremental).
     t_state = state.get_stream(source_key, "tickets")
@@ -208,7 +207,6 @@ def run_sync(
     t_buf: list[dict[str, Any]] = []
     m_buf: list[dict[str, Any]] = []
     synced_ticket_ids: set[int] = set()
-    tickets_seen = 0
     last_t_cursor: str | None = t_cursor
     t_completed = True
     max_tickets = entitlements.max_tickets
@@ -219,7 +217,9 @@ def run_sync(
         support_type_scope=config.support_type_scope,
     ):
         for raw_t in page.items:
-            if max_tickets is not None and tickets_seen >= max_tickets:
+            raw_tid = parse_int(raw_t.get("id"))
+            is_new_ticket = raw_tid is None or raw_tid not in synced_ticket_ids
+            if max_tickets is not None and is_new_ticket and len(synced_ticket_ids) >= max_tickets:
                 truncated = True
                 t_completed = False
                 print(
@@ -238,7 +238,6 @@ def run_sync(
             if tid is not None:
                 synced_ticket_ids.add(int(tid))
             t_buf.append(row)
-            tickets_seen += 1
             if len(t_buf) >= CHUNK_SIZE:
                 _flush_buffer(dest, "tickets", t_buf, t_schema, counts)
 
@@ -261,15 +260,17 @@ def run_sync(
 
     _flush_buffer(dest, "tickets", t_buf, t_schema, counts)
     dest.flush_stream("tickets")
+    _ensure_empty_table(dest, "tickets", t_schema)
     _flush_buffer(dest, "ticket_metrics", m_buf, m_schema, counts)
     dest.flush_stream("ticket_metrics")
+    _ensure_empty_table(dest, "ticket_metrics", m_schema)
     if not truncated:
         state.set_cursor_stream(
             source_key,
             "tickets",
             last_t_cursor,
             completed=t_completed,
-            rows_last_run=tickets_seen,
+            rows_last_run=len(synced_ticket_ids),
         )
         dest.save_state(state)
 
@@ -323,6 +324,7 @@ def run_sync(
             break
     _flush_buffer(dest, "users", u_buf, u_schema, counts)
     dest.flush_stream("users")
+    _ensure_empty_table(dest, "users", u_schema)
     if not truncated:
         state.set_cursor_stream(
             source_key,
@@ -378,6 +380,7 @@ def run_sync(
             break
     _flush_buffer(dest, "organizations", o_buf, o_schema, counts)
     dest.flush_stream("organizations")
+    _ensure_empty_table(dest, "organizations", o_schema)
     if not truncated:
         state.advance_watermark_stream(
             source_key,
@@ -432,6 +435,7 @@ def run_sync(
                 break
         _flush_buffer(dest, "ticket_metric_events", tme_buf, tme_schema, counts)
         dest.flush_stream("ticket_metric_events")
+        _ensure_empty_table(dest, "ticket_metric_events", tme_schema)
         if not truncated:
             state.advance_watermark_stream(
                 source_key,
@@ -505,6 +509,7 @@ def run_sync(
             break
     _flush_buffer(dest, "ticket_field_history", hist_buf, hist_schema, counts)
     dest.flush_stream("ticket_field_history")
+    _ensure_empty_table(dest, "ticket_field_history", hist_schema)
     _flush_buffer(dest, "ticket_comments", cmt_buf, cmt_schema, counts)
     dest.flush_stream("ticket_comments")
     if not truncated:
@@ -559,6 +564,7 @@ def run_sync(
                 sr_high = max(sr_high or 0, page.end_time)
         _flush_buffer(dest, "satisfaction_ratings", sr_buf, sr_schema, counts)
         dest.flush_stream("satisfaction_ratings")
+        _ensure_empty_table(dest, "satisfaction_ratings", sr_schema)
         if not truncated:
             state.advance_watermark_stream(
                 source_key,

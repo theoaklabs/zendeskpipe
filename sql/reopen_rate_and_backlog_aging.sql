@@ -42,6 +42,7 @@ UNION ALL
 SELECT
     'backlog_aging' AS section,
     CASE
+        WHEN age_hours IS NULL THEN '00_unknown'
         WHEN age_hours < 24 THEN '01_<24h'
         WHEN age_hours < 72 THEN '02_1-3d'
         WHEN age_hours < 168 THEN '03_3-7d'
