@@ -22,6 +22,77 @@ from zendeskpipe.pipeline import SyncConfig, run_sync
 from zendeskpipe.zendesk_client import ZendeskAPIError, ZendeskClient
 
 
+_PASSWORD_KEY_RE = re.compile(r"(?i)password\s*=\s*")
+
+
+def _redact_password_kv(text: str) -> str:
+    """Linear-time redactor for password=... values (plain, quoted, doubled-quote, escaped outer quote)."""
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        m = _PASSWORD_KEY_RE.search(text, pos)
+        if m is None:
+            out.append(text[pos:])
+            break
+        out.append(text[pos : m.end()])
+        i = m.end()
+        if i >= n:
+            pos = i
+            break
+
+        ch = text[i]
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                elif text[i] == quote:
+                    if i + 1 < n and text[i + 1] == quote:
+                        i += 2
+                    else:
+                        i += 1
+                        break
+                else:
+                    i += 1
+            out.append("***")
+            pos = min(i, n)
+            continue
+
+        if ch == "\\" and i + 1 < n and text[i + 1] in ("'", '"'):
+            quote = text[i + 1]
+            i += 2
+            while i < n:
+                if text[i] == "\\":
+                    bs_start = i
+                    while i < n and text[i] == "\\":
+                        i += 1
+                    bs_count = i - bs_start
+                    if i < n and text[i] == quote:
+                        i += 1
+                        if bs_count % 4 != 3:
+                            break
+                    elif i < n and bs_count % 2 == 1:
+                        i += 1
+                elif text[i] == quote:
+                    i += 1
+                    break
+                else:
+                    i += 1
+            out.append("***")
+            pos = min(i, n)
+            continue
+
+        val_start = i
+        while i < n and text[i] not in " \t\r\n\v\f&;\"'":
+            i += 1
+        if i > val_start:
+            out.append("***")
+        pos = i
+    return "".join(out)
+
+
 def _redact_secrets(message: str, extra_secrets: list[str | None] | None = None) -> str:
     """Strip DSN passwords, password= key/value pairs, and configured secret values from error text."""
     text = str(message)
@@ -32,12 +103,7 @@ def _redact_secrets(message: str, extra_secrets: list[str | None] | None = None)
             r"\1***\3",
             text,
         )
-    # Redact key=value password patterns (quoted, doubled-quote, escaped outer quote, multiline, unterminated tail).
-    text = re.sub(
-        r"""(?is)(password\s*=\s*)(?:'(?:''|\\.|[^'\\])*\\?(?:'|\Z)|"(?:""|\\.|[^"\\])*\\?(?:"|\Z)|\\'(?:[^'\\]|\\(?:\\(?:\\(?:\\|')|[^'\\])|[^'\\]))*(?:\\'|'|\\{0,3}\Z)|\\"(?:[^"\\]|\\(?:\\(?:\\(?:\\|")|[^"\\])|[^"\\]))*(?:\\"|["]|\\{0,3}\Z)|[^\s&;"']+)""",
-        r"\1***",
-        text,
-    )
+    text = _redact_password_kv(text)
     candidates = [
         os.environ.get("ZENDESK_CLIENT_SECRET"),
         os.environ.get("ZENDESK_API_TOKEN"),

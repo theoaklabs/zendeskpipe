@@ -292,3 +292,37 @@ def test_audit_unknown_when_active_none_state_repair_transform_id_and_pipeline_c
         run_sync(_FailTicketsClient(), dest, _ent("free", 1000), SyncConfig(dest_name="parquet"))  # type: ignore[arg-type]
     assert "checkpoint_tier" not in dest.load_state().source_entry(SK)
     dest.close()
+
+
+def test_redact_password_kv_all_backslash_parities_and_redos():
+    for q in ("'", '"'):
+        open_q = "\\" + q
+        for k in range(0, 9):
+            bs = "\\" * k
+            sample = f"password={open_q}sec{bs}{open_q} dbname=prod"
+            redacted = _redact_secrets(sample)
+            assert "sec" not in redacted, f"Leaked secret for q={q!r}, k={k}: {redacted!r}"
+            if (k + 1) % 4 != 3:
+                assert redacted == "password=*** dbname=prod", f"Unexpected output for q={q!r}, k={k}: {redacted!r}"
+
+    # Specific Pass-12 regression cases
+    assert _redact_secrets(r"password=\'sec\\' dbname=prod") == "password=*** dbname=prod"
+    assert _redact_secrets(r'password=\"sec\\" dbname=prod') == "password=*** dbname=prod"
+    assert _redact_secrets(r"password=\'sec\\\\\\' dbname=prod") == "password=*** dbname=prod"
+    assert _redact_secrets(r"password=\'my secret\\' next=1") == "password=*** next=1"
+    assert _redact_secrets(json.dumps('password="p\\"ret" dbname=prod')) == '"password=*** dbname=prod"'
+    assert _redact_secrets(r"password=\'sec\\\'ret\' dbname=prod") == "password=*** dbname=prod"
+    assert _redact_secrets(r"password=\'mysecret' dbname=prod") == "password=*** dbname=prod"
+    assert _redact_secrets("password='' dbname=prod") == "password=*** dbname=prod"
+    assert _redact_secrets("password=") == "password="
+
+    # Linear-time check on 50k adversarial inputs
+    t0 = time.monotonic()
+    for payload in (
+        "password=\\'" + "\\\\" * 15_000 + "'",
+        "password='" + "\\" * 50_000,
+        "password=" + "a" * 50_000,
+        "a" * 50_000 + "\\'",
+    ):
+        _redact_secrets(payload)
+    assert (time.monotonic() - t0) < 0.2
