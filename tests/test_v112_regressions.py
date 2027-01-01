@@ -500,7 +500,7 @@ def test_bigquery_and_snowflake_sql_builders_and_validation():
         "ticket_id",
         target_types={"subject": "STRING", "ticket_id": "INT64"},
     )
-    assert "ARRAY_AGG(`subject` IGNORE NULLS ORDER BY CASE WHEN `is_scrubbed`" in bq_sql
+    assert "ARRAY_AGG(STRUCT(`subject` AS v) ORDER BY CASE WHEN COALESCE(`is_scrubbed`" in bq_sql
     assert "SAFE_CAST(S.`subject` AS STRING)" in bq_sql
 
     sf_sql = build_sf_merge_sql(

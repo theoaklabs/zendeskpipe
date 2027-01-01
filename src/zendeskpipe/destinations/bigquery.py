@@ -73,6 +73,19 @@ def _arrow_to_bq_type(dtype: pa.DataType) -> str:
     return "STRING"
 
 
+BQ_TYPE_ALIASES = {
+    "INTEGER": "INT64",
+    "INT": "INT64",
+    "FLOAT": "FLOAT64",
+    "BOOLEAN": "BOOL",
+}
+
+
+def _normalize_bq_type(raw_type: str) -> str:
+    up = str(raw_type).upper()
+    return BQ_TYPE_ALIASES.get(up, up)
+
+
 def build_bq_merge_sql(
     target_ref: str,
     staging_ref: str,
@@ -81,12 +94,12 @@ def build_bq_merge_sql(
     pk: str,
     target_types: dict[str, str] | None = None,
 ) -> str:
-    """Build deterministic BigQuery MERGE preserving non-scrubbed ticket data across chunks."""
+    """Build deterministic BigQuery MERGE preserving non-scrubbed data & intentional NULLs across chunks."""
     _check_bq_ref(target_ref)
     _check_bq_ref(staging_ref)
     _check_bq_ident(pk)
     safe_cols = [_check_bq_ident(c) for c in col_names]
-    tgt_map = {k.lower(): v.upper() for k, v in (target_types or {}).items()}
+    tgt_map = {k.lower(): _normalize_bq_type(v) for k, v in (target_types or {}).items()}
 
     def _cast_expr(col: str, expr: str) -> str:
         t = tgt_map.get(col.lower())
@@ -105,13 +118,16 @@ def build_bq_merge_sql(
             )
         elif table_name == "tickets" and c not in SCRUBBED_OVERWRITE_COLS:
             update_clauses.append(
-                f"T.`{c}` = CASE WHEN S.`is_scrubbed` THEN T.`{c}` ELSE {s_expr} END"
+                f"T.`{c}` = CASE WHEN S.`is_scrubbed` AND NOT S.`_zp_has_unscrubbed` THEN T.`{c}` ELSE {s_expr} END"
             )
         else:
             update_clauses.append(f"T.`{c}` = {s_expr}")
 
     if table_name == "tickets":
-        agg_exprs: list[str] = [f"`{pk}`"]
+        agg_exprs: list[str] = [
+            f"`{pk}`",
+            "LOGICAL_OR(NOT COALESCE(`is_scrubbed`, FALSE)) AS `_zp_has_unscrubbed`",
+        ]
         for c in safe_cols:
             if c == pk:
                 continue
@@ -119,11 +135,11 @@ def build_bq_merge_sql(
                 agg_exprs.append(f"MIN(`{c}`) AS `{c}`")
             elif c in SCRUBBED_OVERWRITE_COLS:
                 agg_exprs.append(
-                    f"ARRAY_AGG(`{c}` ORDER BY `_zp_seq` DESC LIMIT 1)[OFFSET(0)] AS `{c}`"
+                    f"ARRAY_AGG(STRUCT(`{c}` AS v) ORDER BY `_zp_seq` DESC LIMIT 1)[OFFSET(0)].v AS `{c}`"
                 )
             else:
                 agg_exprs.append(
-                    f"ARRAY_AGG(`{c}` IGNORE NULLS ORDER BY CASE WHEN `is_scrubbed` THEN 0 ELSE 1 END DESC, `_zp_seq` DESC LIMIT 1)[SAFE_OFFSET(0)] AS `{c}`"
+                    f"ARRAY_AGG(STRUCT(`{c}` AS v) ORDER BY CASE WHEN COALESCE(`is_scrubbed`, FALSE) THEN 0 ELSE 1 END DESC, `_zp_seq` DESC LIMIT 1)[OFFSET(0)].v AS `{c}`"
                 )
         using_sql = f"SELECT {', '.join(agg_exprs)} FROM `{staging_ref}` GROUP BY `{pk}`"
     else:
@@ -194,7 +210,13 @@ class BigQueryDestination:
         rows = list(self.client.query(query).result())
         if not rows:
             return SyncState()
-        return SyncState.from_dict(json.loads(rows[0]["state_json"]))
+        try:
+            return SyncState.from_dict(json.loads(rows[0]["state_json"]))
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(
+                f"Failed to parse BigQuery state JSON in '{self._table_ref(STATE_TABLE)}': {exc}. "
+                "Inspect/restore the state row or run with --full-refresh after clearing it."
+            ) from exc
 
     def save_state(self, state: SyncState) -> None:
         state_ref = self._table_ref(STATE_TABLE)
@@ -224,7 +246,7 @@ class BigQueryDestination:
             table.schema = list(table.schema or []) + additions
             self.client.update_table(table, ["schema"])
         self._target_types[table_name] = {
-            sf.name.lower(): str(sf.field_type).upper() for sf in (table.schema or bq_fields)
+            sf.name.lower(): _normalize_bq_type(sf.field_type) for sf in (table.schema or bq_fields)
         }
 
     def ensure_empty_table(self, table_name: str, schema: pa.Schema) -> None:

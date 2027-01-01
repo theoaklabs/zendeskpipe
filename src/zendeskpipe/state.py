@@ -128,6 +128,8 @@ class SyncState:
         """Reset stream checkpoints for --full-refresh while keeping field_column_map pinned."""
         entry = self.source_entry(source_key)
         entry["streams"] = {}
+        entry.pop("initial_start_epoch", None)
+        entry.pop("initial_start_tier", None)
         entry["updated_at"] = datetime.now(timezone.utc).isoformat()
 
 

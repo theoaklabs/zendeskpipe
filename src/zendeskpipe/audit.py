@@ -68,8 +68,13 @@ def run_audit(
     total_tickets = raw_total_tickets or 0
     total_users = raw_total_users or 0
     total_orgs = raw_total_orgs or 0
-    active_tickets = raw_active_tickets or 0
-    active_30d = int(round(active_tickets * 30.0 / days))
+    active_30d: int | None
+    if raw_active_tickets is None:
+        active_30d = None
+    elif raw_active_tickets > 0:
+        active_30d = max(1, int(round(raw_active_tickets * 30.0 / days)))
+    else:
+        active_30d = 0
 
     # Sample up to 2 pages of trailing 24h events (well within 10/20 rpm burst budgets).
     now_fn = getattr(client, "_wall_clock", time.time)
@@ -78,6 +83,7 @@ def run_audit(
     sample_child_changes = 0
     sample_comments = 0
     sample_te_tickets: set[int] = set()
+    te_unavailable = False
     try:
         for page in client.iter_ticket_events(
             start_time=start_24h,
@@ -99,13 +105,19 @@ def run_audit(
                     elif et == "Comment":
                         sample_comments += 1
     except ZendeskAPIError as exc:
+        te_unavailable = True
         warnings.append(f"ticket_events sample unavailable (HTTP {exc.status_code or 'err'})")
 
     sample_metric_events = 0
+    sample_tme_tickets: set[int] = set()
     tme_unavailable = False
     try:
         for page in client.iter_ticket_metric_events(start_time=start_24h, max_pages=2):
-            sample_metric_events += len(page.items)
+            for ev in page.items:
+                sample_metric_events += 1
+                tid = parse_int(ev.get("ticket_id")) if isinstance(ev, dict) else None
+                if tid is not None:
+                    sample_tme_tickets.add(tid)
     except ZendeskAPIError as exc:
         if exc.status_code in {403, 404}:
             tme_unavailable = True
@@ -113,12 +125,11 @@ def run_audit(
         else:
             warnings.append(f"ticket_metric_events sample unavailable (HTTP {exc.status_code or 'err'})")
 
-    # Derive realistic per-active-ticket multipliers (with conservative defaults when 24h sample is empty).
+    # Derive realistic per-active-ticket multipliers (with independent denominators per stream).
     if sample_te_tickets:
-        n_samp = max(1, len(sample_te_tickets))
-        changes_per_ticket = max(3.0, sample_child_changes / n_samp)
-        comments_per_ticket = max(1.0, sample_comments / n_samp)
-        metric_events_per_ticket = 0.0 if tme_unavailable else max(4.0, sample_metric_events / n_samp)
+        n_te = max(1, len(sample_te_tickets))
+        changes_per_ticket = max(3.0, sample_child_changes / n_te)
+        comments_per_ticket = max(1.0, sample_comments / n_te)
         estimation_basis = (
             "partial count endpoints + 24h event-rate MAR projection"
             if degraded_counts
@@ -127,29 +138,53 @@ def run_audit(
     else:
         changes_per_ticket = 8.0
         comments_per_ticket = 3.0
-        metric_events_per_ticket = 0.0 if tme_unavailable else 6.0
+        if te_unavailable:
+            basis_tail = "ticket_events sample unavailable; conservative default multipliers"
+        else:
+            basis_tail = "conservative default event multipliers (quiet 24h)"
         estimation_basis = (
-            "partial count endpoints + conservative default event multipliers"
+            f"partial count endpoints + {basis_tail}"
             if degraded_counts
-            else "exact ticket/user/org counts + conservative default event multipliers (quiet 24h)"
+            else f"exact ticket/user/org counts + {basis_tail}"
         )
 
-    est_history_mar = int(round(active_30d * changes_per_ticket))
-    est_comments_mar = int(round(active_30d * comments_per_ticket))
-    est_metric_events_mar = int(round(active_30d * metric_events_per_ticket))
-    est_monthly_mar = (
-        active_30d  # tickets
-        + active_30d  # ticket_metrics
-        + est_history_mar
-        + est_comments_mar
-        + est_metric_events_mar
-        + min(total_users, active_30d * 2)
-        + total_orgs
-    )
+    if tme_unavailable:
+        metric_events_per_ticket = 0.0
+    elif sample_tme_tickets:
+        metric_events_per_ticket = max(4.0, sample_metric_events / max(1, len(sample_tme_tickets)))
+    else:
+        metric_events_per_ticket = 6.0
 
-    fivetran_est = estimate_fivetran_monthly_usd(est_monthly_mar)
-    rec_tier, rec_price = recommend_tier(active_30d)
-    explore_cap_exceeded = total_tickets > 50_000 or active_30d > 50_000
+    if active_30d is None:
+        est_history_mar: int | None = None
+        est_comments_mar: int | None = None
+        est_metric_events_mar: int | None = None
+        est_monthly_mar: int | None = None
+        fivetran_est: float | None = None
+        rec_tier = "UNKNOWN"
+        rec_price = "unavailable (active ticket count blocked)"
+    else:
+        est_history_mar = int(round(active_30d * changes_per_ticket))
+        est_comments_mar = int(round(active_30d * comments_per_ticket))
+        est_metric_events_mar = int(round(active_30d * metric_events_per_ticket))
+        est_monthly_mar = (
+            active_30d  # tickets
+            + active_30d  # ticket_metrics
+            + est_history_mar
+            + est_comments_mar
+            + est_metric_events_mar
+            + min(total_users, active_30d * 2)
+            + total_orgs
+        )
+        fivetran_est = estimate_fivetran_monthly_usd(est_monthly_mar)
+        rec_tier, rec_price = recommend_tier(active_30d)
+
+    if total_tickets > 50_000 or (active_30d is not None and active_30d > 50_000):
+        explore_cap_status = "EXCEEDED"
+    elif raw_total_tickets is None:
+        explore_cap_status = "UNKNOWN"
+    else:
+        explore_cap_status = "OK"
 
     return {
         "subdomain": client.subdomain,
@@ -166,13 +201,13 @@ def run_audit(
         "counts": {
             "total_tickets": raw_total_tickets,
             "active_tickets_period": raw_active_tickets,
-            "active_tickets_30d_normalized": active_30d if raw_active_tickets is not None else None,
+            "active_tickets_30d_normalized": active_30d,
             "total_users": raw_total_users,
             "total_organizations": raw_total_orgs,
             "ticket_fields": ticket_fields_count,
         },
         "projected_monthly_mar": {
-            "tickets_and_metrics": active_30d * 2,
+            "tickets_and_metrics": active_30d * 2 if active_30d is not None else None,
             "ticket_field_history": est_history_mar,
             "ticket_comments": est_comments_mar,
             "ticket_metric_events": est_metric_events_mar,
@@ -180,7 +215,7 @@ def run_audit(
         },
         "fivetran_standard_estimate_usd": fivetran_est,
         "fivetran_note": "Paid Fivetran plans bill MAR per connection (no pooling, $5/mo minimum); Fivetran Free covers <=500K total account MAR.",
-        "zendesk_explore_50k_cap": "EXCEEDED" if explore_cap_exceeded else "OK",
+        "zendesk_explore_50k_cap": explore_cap_status,
         "recommended_tier": rec_tier,
         "recommended_price": rec_price,
         "contacted_hosts": client.contacted_hosts,

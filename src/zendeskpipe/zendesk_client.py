@@ -16,6 +16,7 @@ from urllib.parse import urlencode, urlparse
 import httpx
 
 from zendeskpipe.license import normalize_subdomain, validate_subdomain
+from zendeskpipe.transform import parse_int
 
 
 class ZendeskAPIError(RuntimeError):
@@ -508,11 +509,8 @@ class ZendeskClient:
                 return None
             raw = data.get("count")
             if isinstance(raw, dict):
-                val = raw.get("value")
-                return int(val) if val is not None else None
-            if isinstance(raw, int):
-                return raw
-            return None
+                return parse_int(raw.get("value"))
+            return parse_int(raw)
 
         out["total_tickets"] = _read_count("/api/v2/tickets/count.json")
         out["total_users"] = _read_count("/api/v2/users/count.json")
@@ -632,7 +630,6 @@ class ZendeskClient:
         limiter: SlidingWindowLimiter,
         max_pages: int | None = None,
     ) -> Iterator[IncrementalPage]:
-        run_cutoff = int(self._wall_clock()) - 60
         cur_start = safe_start_time(start_time, self._wall_clock())
         params = {"start_time": str(cur_start), **(extra_params or {})}
         url: str | None = f"{self.base_url}{endpoint_path}?{urlencode(params)}"
@@ -643,10 +640,17 @@ class ZendeskClient:
             pages += 1
             seen_urls.add(url)
             data, headers = self._request_json(url, limiter=limiter)
+            page_cutoff = int(self._wall_clock()) - 60
             items = data.get(list_key) if isinstance(data.get(list_key), list) else []
             count = len(items)
             raw_end_time = data.get("end_time")
-            end_time = int(raw_end_time) if raw_end_time is not None else None
+            end_time: int | None
+            if isinstance(raw_end_time, bool) or raw_end_time is None:
+                end_time = None
+            else:
+                end_time = parse_int(raw_end_time)
+                if end_time is None and isinstance(raw_end_time, str):
+                    end_time = _parse_iso_to_epoch(raw_end_time)
             eos = data.get("end_of_stream") is True
             next_page = data.get("next_page")
             next_page_str = str(next_page) if isinstance(next_page, str) and next_page else None
@@ -656,7 +660,7 @@ class ZendeskClient:
             next_url: str | None = None
             if eos or not next_page_str or end_time is None or hit_cap:
                 stop = True
-            elif end_time >= run_cutoff:
+            elif end_time >= page_cutoff:
                 # Never follow next_page with start_time within 60s of now (causes StartTimeTooRecent).
                 stop = True
             elif count == 0 and (end_time <= cur_start or next_page_str in seen_urls):
@@ -671,7 +675,7 @@ class ZendeskClient:
                     file=sys.stderr,
                 )
                 bumped = max(cur_start, end_time) + 1
-                if bumped >= run_cutoff:
+                if bumped >= page_cutoff:
                     stop = True
                 else:
                     cur_start = bumped
@@ -777,7 +781,7 @@ class ZendeskClient:
             has_more = bool(meta.get("has_more"))
             next_link = str(links["next"]) if links.get("next") else None
             hit_cap = max_pages is not None and pages >= max_pages
-            is_final = (not has_more) or (not next_link) or hit_cap
+            is_final = (not has_more) or (not next_link) or (next_link in seen) or hit_cap
             max_created: int | None = None
             for r in items:
                 ep = _parse_iso_to_epoch(r.get("created_at"))
@@ -805,7 +809,7 @@ class ZendeskClient:
                 False,
             ),
             ("ticket_metric_events", f"/api/v2/incremental/ticket_metric_events.json?start_time={ts}", True),
-            ("ticket_events", f"/api/v2/incremental/ticket_events.json?start_time={ts}&include=comment_events", False),
+            ("ticket_events", f"/api/v2/incremental/ticket_events.json?start_time={ts}&include=comment_events&support_type_scope={support_type_scope}", False),
             ("users_cursor", f"/api/v2/incremental/users/cursor.json?start_time={ts}", False),
             ("organizations", f"/api/v2/incremental/organizations.json?start_time={ts}", False),
             ("groups", "/api/v2/groups.json?page[size]=100", False),

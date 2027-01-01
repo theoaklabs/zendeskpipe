@@ -35,6 +35,7 @@ status_transitions AS (
         created_at
     FROM read_parquet('./out/ticket_field_history/**/*.parquet', union_by_name = true)
     WHERE field_name = 'status'
+      AND ticket_id IN (SELECT ticket_id FROM tickets)
 )
 SELECT
     'reopen_summary' AS section,

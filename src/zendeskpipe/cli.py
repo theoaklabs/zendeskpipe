@@ -24,10 +24,10 @@ from zendeskpipe.zendesk_client import ZendeskAPIError, ZendeskClient
 def _redact_secrets(message: str, extra_secrets: list[str | None] | None = None) -> str:
     """Strip DSN passwords, password= key/value pairs, and configured secret values from error text."""
     text = str(message)
-    # Redact URI userinfo passwords (e.g., postgresql://user:pass@host)
-    text = re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:@/\s]+:)([^@/\s]+)(@)", r"\1***\3", text)
-    # Redact key=value password patterns
-    text = re.sub(r"(?i)(password\s*=\s*)([^\s&;\"']+)", r"\1***", text)
+    # Redact URI userinfo passwords including unencoded '@' inside password (match up to last '@' before host).
+    text = re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:@/\s]+:)([^/\s]+)(@)", r"\1***\3", text)
+    # Redact key=value password patterns including single- or double-quoted libpq values.
+    text = re.sub(r"""(?i)(password\s*=\s*)(?:'[^']*'|"[^"]*"|[^\s&;"']+)""", r"\1***", text)
     candidates = [
         os.environ.get("ZENDESK_CLIENT_SECRET"),
         os.environ.get("ZENDESK_API_TOKEN"),
@@ -35,6 +35,7 @@ def _redact_secrets(message: str, extra_secrets: list[str | None] | None = None)
         os.environ.get("SNOWFLAKE_PASSWORD"),
         os.environ.get("SNOWFLAKE_PRIVATE_KEY_PASSPHRASE"),
         os.environ.get("AWS_SECRET_ACCESS_KEY"),
+        os.environ.get("AWS_SESSION_TOKEN"),
         os.environ.get("ZENDESKPIPE_LICENSE_KEY"),
         os.environ.get("ZENDESKPIPE_PII_SALT"),
     ]
@@ -358,6 +359,10 @@ def cmd_audit(
         safe_msg = _redact_secrets(str(exc), [client_secret, api_token])
         click.echo(f"Audit failed: {safe_msg}", err=True)
         sys.exit(1)
+    except Exception as exc:
+        safe_msg = _redact_secrets(str(exc), [client_secret, api_token])
+        click.echo(f"Audit failed ({type(exc).__name__}): {safe_msg}", err=True)
+        sys.exit(1)
 
     if json_output:
         click.echo(json.dumps(report, indent=2, sort_keys=True))
@@ -375,8 +380,18 @@ def cmd_audit(
         )
         for warn in report.get("warnings") or []:
             click.echo(f"  [warning] {warn}")
-        click.echo(f"  Projected Monthly MAR: ~{m['total_estimated_mar']:,}")
-        click.echo(f"  Fivetran Standard Est.: ${report['fivetran_standard_estimate_usd']:,.2f}/mo ({report['fivetran_note']})")
+        mar_total = m["total_estimated_mar"]
+        click.echo(
+            f"  Projected Monthly MAR: ~{mar_total:,}"
+            if isinstance(mar_total, int)
+            else "  Projected Monthly MAR: unavailable"
+        )
+        ft_est = report["fivetran_standard_estimate_usd"]
+        click.echo(
+            f"  Fivetran Standard Est.: ${ft_est:,.2f}/mo ({report['fivetran_note']})"
+            if isinstance(ft_est, (int, float))
+            else f"  Fivetran Standard Est.: unavailable ({report['fivetran_note']})"
+        )
         click.echo(f"  Zendesk Explore 50K Cap: {report['zendesk_explore_50k_cap']}")
         click.echo(f"  Recommended Tier: {report['recommended_tier']} ({report['recommended_price']})")
     if log_http_hosts:
@@ -406,6 +421,10 @@ def _run_doctor(
     except (ZendeskAPIError, ValueError) as exc:
         safe_msg = _redact_secrets(str(exc), [client_secret, api_token])
         click.echo(f"Doctor failed: {safe_msg}", err=True)
+        sys.exit(1)
+    except Exception as exc:
+        safe_msg = _redact_secrets(str(exc), [client_secret, api_token])
+        click.echo(f"Doctor failed ({type(exc).__name__}): {safe_msg}", err=True)
         sys.exit(1)
 
     has_error = any(p["status"] == "ERROR" for p in probes)

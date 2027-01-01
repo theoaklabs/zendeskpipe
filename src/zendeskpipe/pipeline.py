@@ -151,17 +151,26 @@ def run_sync(
         )
 
     state: SyncState = dest.load_state()
-    existing_subdomains = {
-        normalize_subdomain(sk.split("::", 1)[0])
-        for sk in state.sources
-        if normalize_subdomain(sk.split("::", 1)[0])
-    }
-    other_subdomains = sorted(existing_subdomains - {subdomain})
-    if other_subdomains:
+    other_keys = sorted(set(state.sources.keys()) - {source_key})
+    if other_keys:
+        existing_subdomains = sorted(
+            {
+                normalize_subdomain(sk.split("::", 1)[0])
+                for sk in other_keys
+                if normalize_subdomain(sk.split("::", 1)[0])
+            }
+        )
+        other_subdomains = [sd for sd in existing_subdomains if sd != subdomain]
+        if other_subdomains:
+            raise ValueError(
+                f"Destination already contains state for Zendesk subdomain(s) [{', '.join(other_subdomains)}]. "
+                f"Use a separate --output-dir, --s3-uri, --pg-schema, --bq-dataset, or --sf-schema "
+                f"for '{subdomain}' to prevent ticket_id collisions and state clobbering."
+            )
         raise ValueError(
-            f"Destination already contains state for Zendesk subdomain(s) [{', '.join(other_subdomains)}]. "
-            f"Use a separate --output-dir, --s3-uri, --pg-schema, --bq-dataset, or --sf-schema "
-            f"for '{subdomain}' to prevent ticket_id collisions and state clobbering."
+            f"Destination already contains state for '{other_keys[0]}' with a different --support-type-scope. "
+            f"Use a separate destination namespace (or --full-refresh only on the matching scope) to avoid "
+            f"mixing ticket sets and breaking cf_* column pinning."
         )
     enforce_and_record_subdomain(state, entitlements, subdomain)
     if config.full_refresh:
@@ -177,15 +186,48 @@ def run_sync(
 
     source_entry = state.source_entry(source_key)
     persisted_start = source_entry.get("initial_start_epoch")
-    if not config.full_refresh and isinstance(persisted_start, int):
-        default_start_epoch = persisted_start
+    persisted_tier = source_entry.get("initial_start_tier")
+    streams_map = source_entry.get("streams") if isinstance(source_entry.get("streams"), dict) else {}
+    has_active_checkpoints = any(
+        isinstance(st, dict) and bool(st.get("after_cursor") or st.get("watermark_epoch"))
+        for st in streams_map.values()
+    )
+    can_reuse_persisted = (
+        not config.full_refresh
+        and config.since_days is None
+        and has_active_checkpoints
+        and isinstance(persisted_start, int)
+        and not isinstance(persisted_start, bool)
+        and (persisted_tier != "free" or entitlements.tier == "free")
+    )
+    if can_reuse_persisted:
+        default_start_epoch = int(persisted_start)
     else:
+        # Clear any stale initial_start_epoch (e.g. Free Sandbox -> Paid upgrade or explicit --since-days).
+        source_entry.pop("initial_start_epoch", None)
+        source_entry.pop("initial_start_tier", None)
         default_start_epoch = (
             max(0, now_epoch - effective_since_days * 86400)
             if effective_since_days is not None
             else 0
         )
-        source_entry["initial_start_epoch"] = default_start_epoch
+
+    def _finish_partial() -> SyncResult:
+        if not truncated:
+            source_entry["initial_start_epoch"] = default_start_epoch
+            source_entry["initial_start_tier"] = entitlements.tier
+            dest.save_state(state)
+        return SyncResult(
+            exit_code=3,
+            tier=entitlements.tier,
+            subdomain=subdomain,
+            truncated=truncated,
+            partial_runtime=True,
+            rows_by_table=counts,
+            skipped_streams=skipped,
+            contacted_hosts=client.contacted_hosts,
+            effective_since_days=effective_since_days,
+        )
 
     budget = _BudgetTracker(config.max_runtime_minutes)
     counts: dict[str, int] = {}
@@ -209,12 +251,28 @@ def run_sync(
     _ensure_empty_table(dest, "ticket_fields", tf_schema)
     dest.save_state(state)
 
-    raw_groups = client.fetch_groups()
     grp_schema = build_table_schema("groups")
-    grp_rows = [transform_group(g, synced_at=synced_at) for g in raw_groups]
-    _flush_buffer(dest, "groups", grp_rows, grp_schema, counts)
-    dest.flush_stream("groups")
-    _ensure_empty_table(dest, "groups", grp_schema)
+    try:
+        raw_groups = client.fetch_groups()
+        grp_rows = [
+            transform_group(g, synced_at=synced_at, exclude_free_text=config.exclude_free_text)
+            for g in raw_groups
+        ]
+        _flush_buffer(dest, "groups", grp_rows, grp_schema, counts)
+        dest.flush_stream("groups")
+        _ensure_empty_table(dest, "groups", grp_schema)
+    except ZendeskForbiddenError as exc:
+        skipped["groups"] = f"HTTP 403 (plan/scope gated): {str(exc)[:120]}"
+        _ensure_empty_table(dest, "groups", grp_schema)
+    except ZendeskAPIError as exc:
+        if exc.status_code == 404:
+            skipped["groups"] = "HTTP 404 (unavailable on plan)"
+            _ensure_empty_table(dest, "groups", grp_schema)
+        else:
+            raise
+
+    if budget.exceeded():
+        return _finish_partial()
 
     # 2. Tickets + sideloaded metric_sets (cursor incremental).
     t_state = state.get_stream(source_key, "tickets")
@@ -298,18 +356,8 @@ def run_sync(
         )
         dest.save_state(state)
 
-    if partial_runtime:
-        return SyncResult(
-            exit_code=3,
-            tier=entitlements.tier,
-            subdomain=subdomain,
-            truncated=truncated,
-            partial_runtime=True,
-            rows_by_table=counts,
-            skipped_streams=skipped,
-            contacted_hosts=client.contacted_hosts,
-            effective_since_days=effective_since_days,
-        )
+    if partial_runtime or budget.exceeded():
+        return _finish_partial()
 
     # Apply child-stream page caps ONLY on Free Sandbox or when truncated by a ticket cap.
     # Paid Starter/Team/Scale non-truncated runs must never silently cap pages.
@@ -319,7 +367,7 @@ def run_sync(
         else {}
     )
 
-    # 3. Users (cursor incremental).
+    # 3. Users (cursor incremental, graceful 403/404 skip).
     u_state = state.get_stream(source_key, "users")
     u_cursor = None if config.full_refresh else u_state.get("after_cursor")
     u_start = default_start_epoch if not u_cursor else 0
@@ -330,60 +378,60 @@ def run_sync(
     u_completed = True
     u_cap = page_caps.get("users")
     u_pages = 0
-    for page in client.iter_users_cursor(
-        start_time=u_start,
-        after_cursor=u_cursor,
-        max_pages=u_cap,
-    ):
-        u_pages += 1
-        for raw_u in page.items:
-            u_buf.append(
-                transform_user(
-                    raw_u,
-                    synced_at=synced_at,
-                    hash_user_pii=config.hash_user_pii,
-                    pii_salt=config.pii_salt,
-                    exclude_free_text=config.exclude_free_text,
+    try:
+        for page in client.iter_users_cursor(
+            start_time=u_start,
+            after_cursor=u_cursor,
+            max_pages=u_cap,
+        ):
+            u_pages += 1
+            for raw_u in page.items:
+                u_buf.append(
+                    transform_user(
+                        raw_u,
+                        synced_at=synced_at,
+                        hash_user_pii=config.hash_user_pii,
+                        pii_salt=config.pii_salt,
+                        exclude_free_text=config.exclude_free_text,
+                    )
                 )
+                u_seen += 1
+                if len(u_buf) >= CHUNK_SIZE:
+                    _flush_buffer(dest, "users", u_buf, u_schema, counts)
+            if page.after_cursor:
+                last_u_cursor = page.after_cursor
+            if u_cap is not None and u_pages >= u_cap and not page.end_of_stream:
+                u_completed = False
+            if budget.exceeded() and not page.is_final:
+                partial_runtime = True
+                u_completed = False
+                break
+        _flush_buffer(dest, "users", u_buf, u_schema, counts)
+        dest.flush_stream("users")
+        _ensure_empty_table(dest, "users", u_schema)
+        if not truncated:
+            state.set_cursor_stream(
+                source_key,
+                "users",
+                last_u_cursor,
+                completed=u_completed,
+                rows_last_run=u_seen,
             )
-            u_seen += 1
-            if len(u_buf) >= CHUNK_SIZE:
-                _flush_buffer(dest, "users", u_buf, u_schema, counts)
-        if page.after_cursor:
-            last_u_cursor = page.after_cursor
-        if u_cap is not None and u_pages >= u_cap and not page.end_of_stream:
-            u_completed = False
-        if budget.exceeded() and not page.is_final:
-            partial_runtime = True
-            u_completed = False
-            break
-    _flush_buffer(dest, "users", u_buf, u_schema, counts)
-    dest.flush_stream("users")
-    _ensure_empty_table(dest, "users", u_schema)
-    if not truncated:
-        state.set_cursor_stream(
-            source_key,
-            "users",
-            last_u_cursor,
-            completed=u_completed,
-            rows_last_run=u_seen,
-        )
-        dest.save_state(state)
+            dest.save_state(state)
+    except ZendeskForbiddenError as exc:
+        skipped["users"] = f"HTTP 403 (plan/scope gated): {str(exc)[:120]}"
+        _ensure_empty_table(dest, "users", u_schema)
+    except ZendeskAPIError as exc:
+        if exc.status_code == 404:
+            skipped["users"] = "HTTP 404 (unavailable on plan)"
+            _ensure_empty_table(dest, "users", u_schema)
+        else:
+            raise
 
-    if partial_runtime:
-        return SyncResult(
-            exit_code=3,
-            tier=entitlements.tier,
-            subdomain=subdomain,
-            truncated=truncated,
-            partial_runtime=True,
-            rows_by_table=counts,
-            skipped_streams=skipped,
-            contacted_hosts=client.contacted_hosts,
-            effective_since_days=effective_since_days,
-        )
+    if partial_runtime or budget.exceeded():
+        return _finish_partial()
 
-    # 4. Organizations (time incremental, 10 rpm).
+    # 4. Organizations (time incremental, 10 rpm, graceful 403/404 skip).
     o_state = state.get_stream(source_key, "organizations")
     o_wm = 0 if config.full_refresh else int(o_state.get("watermark_epoch") or 0)
     o_start = o_wm if o_wm > 0 else default_start_epoch
@@ -394,55 +442,55 @@ def run_sync(
     o_completed = True
     o_cap = page_caps.get("organizations")
     o_pages = 0
-    for page in client.iter_organizations(
-        start_time=o_start,
-        max_pages=o_cap,
-    ):
-        o_pages += 1
-        for raw_o in page.items:
-            o_buf.append(
-                transform_organization(
-                    raw_o,
-                    synced_at=synced_at,
-                    exclude_free_text=config.exclude_free_text,
+    try:
+        for page in client.iter_organizations(
+            start_time=o_start,
+            max_pages=o_cap,
+        ):
+            o_pages += 1
+            for raw_o in page.items:
+                o_buf.append(
+                    transform_organization(
+                        raw_o,
+                        synced_at=synced_at,
+                        exclude_free_text=config.exclude_free_text,
+                    )
                 )
+                o_seen += 1
+                if len(o_buf) >= CHUNK_SIZE:
+                    _flush_buffer(dest, "organizations", o_buf, o_schema, counts)
+            if page.end_time is not None:
+                o_high = max(o_high or 0, page.end_time)
+            if o_cap is not None and o_pages >= o_cap and not page.end_of_stream:
+                o_completed = False
+            if budget.exceeded() and not page.is_final:
+                partial_runtime = True
+                o_completed = False
+                break
+        _flush_buffer(dest, "organizations", o_buf, o_schema, counts)
+        dest.flush_stream("organizations")
+        _ensure_empty_table(dest, "organizations", o_schema)
+        if not truncated:
+            state.advance_watermark_stream(
+                source_key,
+                "organizations",
+                o_high,
+                completed=o_completed,
+                rows_last_run=o_seen,
             )
-            o_seen += 1
-            if len(o_buf) >= CHUNK_SIZE:
-                _flush_buffer(dest, "organizations", o_buf, o_schema, counts)
-        if page.end_time is not None:
-            o_high = max(o_high or 0, page.end_time)
-        if o_cap is not None and o_pages >= o_cap and not page.end_of_stream:
-            o_completed = False
-        if budget.exceeded() and not page.is_final:
-            partial_runtime = True
-            o_completed = False
-            break
-    _flush_buffer(dest, "organizations", o_buf, o_schema, counts)
-    dest.flush_stream("organizations")
-    _ensure_empty_table(dest, "organizations", o_schema)
-    if not truncated:
-        state.advance_watermark_stream(
-            source_key,
-            "organizations",
-            o_high,
-            completed=o_completed,
-            rows_last_run=o_seen,
-        )
-        dest.save_state(state)
+            dest.save_state(state)
+    except ZendeskForbiddenError as exc:
+        skipped["organizations"] = f"HTTP 403 (plan/scope gated): {str(exc)[:120]}"
+        _ensure_empty_table(dest, "organizations", o_schema)
+    except ZendeskAPIError as exc:
+        if exc.status_code == 404:
+            skipped["organizations"] = "HTTP 404 (unavailable on plan)"
+            _ensure_empty_table(dest, "organizations", o_schema)
+        else:
+            raise
 
-    if partial_runtime:
-        return SyncResult(
-            exit_code=3,
-            tier=entitlements.tier,
-            subdomain=subdomain,
-            truncated=truncated,
-            partial_runtime=True,
-            rows_by_table=counts,
-            skipped_streams=skipped,
-            contacted_hosts=client.contacted_hosts,
-            effective_since_days=effective_since_days,
-        )
+    if partial_runtime or budget.exceeded():
+        return _finish_partial()
 
     # 5. Ticket Metric Events (raw immutable SLA ledger, 10 rpm, graceful 403/404 skip).
     # Child streams ALWAYS start from saved watermark or effective lookback (never min(created_at)).
@@ -500,20 +548,10 @@ def run_sync(
         else:
             raise
 
-    if partial_runtime:
-        return SyncResult(
-            exit_code=3,
-            tier=entitlements.tier,
-            subdomain=subdomain,
-            truncated=truncated,
-            partial_runtime=True,
-            rows_by_table=counts,
-            skipped_streams=skipped,
-            contacted_hosts=client.contacted_hosts,
-            effective_since_days=effective_since_days,
-        )
+    if partial_runtime or budget.exceeded():
+        return _finish_partial()
 
-    # 6. Ticket Events -> ticket_field_history + ticket_comments (20 rpm).
+    # 6. Ticket Events -> ticket_field_history + ticket_comments (20 rpm, graceful 403/404 skip).
     te_state = state.get_stream(source_key, "ticket_events")
     te_wm = 0 if config.full_refresh else int(te_state.get("watermark_epoch") or 0)
     te_start = te_wm if te_wm > 0 else default_start_epoch
@@ -526,81 +564,91 @@ def run_sync(
     te_completed = True
     te_cap = page_caps.get("ticket_events")
     te_pages = 0
-    for page in client.iter_ticket_events(
-        start_time=te_start,
-        include_comments=not effective_exclude_comments,
-        support_type_scope=config.support_type_scope,
-        max_pages=te_cap,
-    ):
-        te_pages += 1
-        for raw_te in page.items:
-            raw_tid = parse_int(raw_te.get("ticket_id"))
-            if truncated and raw_tid is not None and raw_tid not in synced_ticket_ids:
-                continue
-            h_rows, c_rows = transform_ticket_event(
-                raw_te,
-                field_catalog,
-                synced_at=synced_at,
-                include_comments=not effective_exclude_comments,
-                exclude_free_text=config.exclude_free_text,
-                hash_user_pii=config.hash_user_pii,
+    try:
+        for page in client.iter_ticket_events(
+            start_time=te_start,
+            include_comments=not effective_exclude_comments,
+            support_type_scope=config.support_type_scope,
+            max_pages=te_cap,
+        ):
+            te_pages += 1
+            for raw_te in page.items:
+                raw_tid = parse_int(raw_te.get("ticket_id"))
+                if truncated and raw_tid is not None and raw_tid not in synced_ticket_ids:
+                    continue
+                h_rows, c_rows = transform_ticket_event(
+                    raw_te,
+                    field_catalog,
+                    synced_at=synced_at,
+                    include_comments=not effective_exclude_comments,
+                    exclude_free_text=config.exclude_free_text,
+                    hash_user_pii=config.hash_user_pii,
+                )
+                hist_buf.extend(h_rows)
+                cmt_buf.extend(c_rows)
+                te_seen += len(h_rows) + len(c_rows)
+                if len(hist_buf) >= CHUNK_SIZE:
+                    _flush_buffer(dest, "ticket_field_history", hist_buf, hist_schema, counts)
+                if len(cmt_buf) >= CHUNK_SIZE:
+                    _flush_buffer(dest, "ticket_comments", cmt_buf, cmt_schema, counts)
+            if page.end_time is not None:
+                te_high = max(te_high or 0, page.end_time)
+            if te_cap is not None and te_pages >= te_cap and not page.end_of_stream:
+                te_completed = False
+            if budget.exceeded() and not page.is_final:
+                partial_runtime = True
+                te_completed = False
+                break
+        _flush_buffer(dest, "ticket_field_history", hist_buf, hist_schema, counts)
+        dest.flush_stream("ticket_field_history")
+        _ensure_empty_table(dest, "ticket_field_history", hist_schema)
+        _flush_buffer(dest, "ticket_comments", cmt_buf, cmt_schema, counts)
+        dest.flush_stream("ticket_comments")
+        if not effective_exclude_comments:
+            _ensure_empty_table(dest, "ticket_comments", cmt_schema)
+        if not truncated:
+            state.advance_watermark_stream(
+                source_key,
+                "ticket_events",
+                te_high,
+                completed=te_completed,
+                rows_last_run=te_seen,
             )
-            hist_buf.extend(h_rows)
-            cmt_buf.extend(c_rows)
-            te_seen += len(h_rows) + len(c_rows)
-            if len(hist_buf) >= CHUNK_SIZE:
-                _flush_buffer(dest, "ticket_field_history", hist_buf, hist_schema, counts)
-            if len(cmt_buf) >= CHUNK_SIZE:
-                _flush_buffer(dest, "ticket_comments", cmt_buf, cmt_schema, counts)
-        if page.end_time is not None:
-            te_high = max(te_high or 0, page.end_time)
-        if te_cap is not None and te_pages >= te_cap and not page.end_of_stream:
-            te_completed = False
-        if budget.exceeded() and not page.is_final:
-            partial_runtime = True
-            te_completed = False
-            break
-    _flush_buffer(dest, "ticket_field_history", hist_buf, hist_schema, counts)
-    dest.flush_stream("ticket_field_history")
-    _ensure_empty_table(dest, "ticket_field_history", hist_schema)
-    _flush_buffer(dest, "ticket_comments", cmt_buf, cmt_schema, counts)
-    dest.flush_stream("ticket_comments")
-    if not effective_exclude_comments:
-        _ensure_empty_table(dest, "ticket_comments", cmt_schema)
-    if not truncated:
-        state.advance_watermark_stream(
-            source_key,
-            "ticket_events",
-            te_high,
-            completed=te_completed,
-            rows_last_run=te_seen,
-        )
-        dest.save_state(state)
+            dest.save_state(state)
+    except ZendeskForbiddenError as exc:
+        skipped["ticket_events"] = f"HTTP 403 (plan/scope gated): {str(exc)[:120]}"
+        _ensure_empty_table(dest, "ticket_field_history", hist_schema)
+        if not effective_exclude_comments:
+            _ensure_empty_table(dest, "ticket_comments", cmt_schema)
+    except ZendeskAPIError as exc:
+        if exc.status_code == 404:
+            skipped["ticket_events"] = "HTTP 404 (unavailable on plan)"
+            _ensure_empty_table(dest, "ticket_field_history", hist_schema)
+            if not effective_exclude_comments:
+                _ensure_empty_table(dest, "ticket_comments", cmt_schema)
+        else:
+            raise
 
-    if partial_runtime:
-        return SyncResult(
-            exit_code=3,
-            tier=entitlements.tier,
-            subdomain=subdomain,
-            truncated=truncated,
-            partial_runtime=True,
-            rows_by_table=counts,
-            skipped_streams=skipped,
-            contacted_hosts=client.contacted_hosts,
-            effective_since_days=effective_since_days,
-        )
+    if partial_runtime or budget.exceeded():
+        return _finish_partial()
 
     # 7. Satisfaction Ratings (7-day lookback, sort=created_at, graceful 403/404 skip).
     sr_state = state.get_stream(source_key, "satisfaction_ratings")
     sr_wm = 0 if config.full_refresh else int(sr_state.get("watermark_epoch") or 0)
-    sr_start = sr_wm if sr_wm > 0 else default_start_epoch
+    sr_lookback_cursor = None if config.full_refresh else sr_state.get("lookback_cursor_epoch")
+    sr_completed_prev = bool(sr_state.get("completed", True))
+    if not sr_completed_prev and isinstance(sr_lookback_cursor, int) and not isinstance(sr_lookback_cursor, bool):
+        sr_start = sr_lookback_cursor
+        sr_apply_lookback = False
+    else:
+        sr_start = sr_wm if sr_wm > 0 else default_start_epoch
+        sr_apply_lookback = sr_completed_prev
     sr_schema = build_table_schema("satisfaction_ratings")
     sr_buf: list[dict[str, Any]] = []
     sr_seen = 0
     sr_high: int | None = None
     sr_completed = True
     sr_cap = page_caps.get("satisfaction_ratings")
-    sr_apply_lookback = bool(sr_state.get("completed", True))
     sr_pages = 0
     try:
         for page in client.iter_satisfaction_ratings(
@@ -641,6 +689,11 @@ def run_sync(
                 rows_last_run=sr_seen,
                 overlap_seconds=0,
             )
+            sr_entry = state.get_stream(source_key, "satisfaction_ratings")
+            if sr_completed:
+                sr_entry.pop("lookback_cursor_epoch", None)
+            elif sr_high is not None:
+                sr_entry["lookback_cursor_epoch"] = int(sr_high)
             dest.save_state(state)
     except ZendeskForbiddenError as exc:
         skipped["satisfaction_ratings"] = f"HTTP 403 (plan/scope gated): {str(exc)[:120]}"
@@ -652,9 +705,13 @@ def run_sync(
         else:
             raise
 
-    # Clear initial_start_epoch once the full sync finishes without partial/truncated exit.
-    if not partial_runtime and not truncated:
-        source_entry.pop("initial_start_epoch", None)
+    if partial_runtime:
+        return _finish_partial()
+
+    # Clear initial_start_epoch on non-partial completion (including Free Sandbox truncated runs
+    # so upgrading to a paid tier never inherits the 30-day Free Sandbox window).
+    source_entry.pop("initial_start_epoch", None)
+    source_entry.pop("initial_start_tier", None)
 
     # Persist final state (including field_column_map & licensed_subdomains).
     dest.save_state(state)

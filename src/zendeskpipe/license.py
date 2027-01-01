@@ -130,7 +130,11 @@ def verify_license_key(
 
     signature = _b64url_decode(sig_b64)
     try:
-        public_key.verify(signature, payload_b64.encode("ascii"))
+        payload_bytes = payload_b64.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise LicenseError("License key must contain ASCII characters only.") from exc
+    try:
+        public_key.verify(signature, payload_bytes)
     except InvalidSignature as exc:
         raise LicenseError("License signature verification failed.") from exc
 

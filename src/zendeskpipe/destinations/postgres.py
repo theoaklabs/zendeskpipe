@@ -28,7 +28,7 @@ def _arrow_to_pg_type(dtype: pa.DataType) -> str:
     if pa.types.is_date32(dtype):
         return "DATE"
     if pa.types.is_timestamp(dtype):
-        return "TIMESTAMPTZ"
+        return "TIMESTAMP WITH TIME ZONE"
     return "TEXT"
 
 
@@ -117,30 +117,51 @@ class PostgresDestination:
         self._ensured_cols: dict[str, dict[str, str]] = {}
 
     def load_state(self) -> SyncState:
-        with self.conn.cursor() as cur:
-            cur.execute(
-                sql.SQL("SELECT state_json FROM {} WHERE source_key = 'default'").format(
-                    sql.Identifier(self.schema, STATE_TABLE)
+        try:
+            with self.conn.cursor() as cur:
+                cur.execute(
+                    sql.SQL("SELECT state_json FROM {} WHERE source_key = 'default'").format(
+                        sql.Identifier(self.schema, STATE_TABLE)
+                    )
                 )
-            )
-            row = cur.fetchone()
+                row = cur.fetchone()
+            self.conn.commit()
+        except BaseException:
+            try:
+                self.conn.rollback()
+            except Exception:
+                pass
+            raise
         if not row or not row[0]:
             return SyncState()
-        return SyncState.from_dict(json.loads(row[0]))
+        try:
+            return SyncState.from_dict(json.loads(row[0]))
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(
+                f"Failed to parse Postgres state JSON in '{self.schema}.{STATE_TABLE}': {exc}. "
+                "Inspect/restore the state row or run with --full-refresh after clearing it."
+            ) from exc
 
     def save_state(self, state: SyncState) -> None:
         payload = json.dumps(state.to_dict(), sort_keys=True)
-        with self.conn.cursor() as cur:
-            cur.execute(
-                sql.SQL(
-                    "INSERT INTO {} (source_key, state_json, updated_at) "
-                    "VALUES ('default', %s, NOW()) "
-                    "ON CONFLICT (source_key) DO UPDATE "
-                    "SET state_json = EXCLUDED.state_json, updated_at = NOW()"
-                ).format(sql.Identifier(self.schema, STATE_TABLE)),
-                (payload,),
-            )
-        self.conn.commit()
+        try:
+            with self.conn.cursor() as cur:
+                cur.execute(
+                    sql.SQL(
+                        "INSERT INTO {} (source_key, state_json, updated_at) "
+                        "VALUES ('default', %s, NOW()) "
+                        "ON CONFLICT (source_key) DO UPDATE "
+                        "SET state_json = EXCLUDED.state_json, updated_at = NOW()"
+                    ).format(sql.Identifier(self.schema, STATE_TABLE)),
+                    (payload,),
+                )
+            self.conn.commit()
+        except BaseException:
+            try:
+                self.conn.rollback()
+            except Exception:
+                pass
+            raise
 
     def _ensure_table_and_columns(self, table_name: str, schema: pa.Schema) -> dict[str, str]:
         """Ensure target table and columns exist, returning effective target PG column types."""

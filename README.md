@@ -35,7 +35,7 @@ Built by [Oak Labs LLC](https://www.theoaklabs.com/zendeskpipe) as a signed Dock
    Every request is locked strictly to `https://<subdomain>.zendesk.com`. License checks (`ZP1.*` Ed25519 keys) execute 100% offline with zero network calls.
 3. **Self-Build in 60 Seconds:** Prefer building inside your own registry?
    ```bash
-   docker build -t internal/zendeskpipe https://github.com/theoaklabs/zendeskpipe.git#v1.1.1
+   docker build -t internal/zendeskpipe https://github.com/theoaklabs/zendeskpipe.git#v1.1.3
    ```
 
 ## Quick Start (Confidential OAuth -> Local Parquet)
@@ -78,7 +78,7 @@ docker run --rm --user "$(id -u):$(id -g)" \
 | `bigquery` | `BQ_PROJECT`, `GOOGLE_APPLICATION_CREDENTIALS` (optional `BQ_DATASET`, `BQ_LOCATION`) | 25K-row Parquet staging `MERGE`. |
 | `snowflake` | `SNOWFLAKE_ACCOUNT`, `SNOWFLAKE_USER`, `SNOWFLAKE_DATABASE`, `SNOWFLAKE_WAREHOUSE`, plus `SNOWFLAKE_PRIVATE_KEY_PATH` (or `SNOWFLAKE_PASSWORD`) | 25K-row Parquet `PUT`/`COPY` + `MERGE` with UTC session. |
 
-> **Multi-subdomain note (Team / Scale):** Zendesk ticket IDs start at `1` in every account. Use a separate `--output-dir`, `--s3-prefix`, `--pg-schema`, `--bq-dataset`, or `--sf-schema` per subdomain. ZendeskPipe refuses to mix two subdomains into the same destination state to prevent overwrites.
+> **Multi-subdomain note (Team / Scale):** Zendesk ticket IDs start at `1` in every account. Use a separate `--output-dir`, `--s3-uri`, `--pg-schema`, `--bq-dataset`, or `--sf-schema` per subdomain. ZendeskPipe refuses to mix two subdomains into the same destination state to prevent overwrites.
 
 ## CLI Commands
 | Command | Purpose |

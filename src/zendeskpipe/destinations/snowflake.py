@@ -60,29 +60,45 @@ def build_sf_merge_sql(
     table_name: str,
     col_names: list[str],
     pk: str,
+    target_types: dict[str, str] | None = None,
 ) -> str:
-    """Build deterministic Snowflake MERGE preserving non-scrubbed ticket data across chunks."""
+    """Build deterministic Snowflake MERGE preserving non-scrubbed data & intentional NULLs across chunks."""
     _check_sf_ref(target_table)
     _check_sf_ref(staging_table)
     _check_ident(pk)
     safe_cols = [_check_ident(c) for c in col_names]
+    tgt_map = {k.upper(): v.upper() for k, v in (target_types or {}).items()}
+
+    def _cast_expr(col: str, expr: str) -> str:
+        uc = col.upper()
+        t = tgt_map.get(uc)
+        if not t or not col.startswith("cf_"):
+            return expr
+        if t.startswith("VARCHAR") or t.startswith("TEXT") or t.startswith("STRING"):
+            return f"TO_VARCHAR({expr})"
+        return f"TRY_CAST({expr} AS {t})"
+
     update_clauses: list[str] = []
     for c in safe_cols:
         uc = c.upper()
         if c == pk:
             continue
+        s_expr = _cast_expr(c, f'S."{uc}"')
         if table_name == "tickets" and c == "deleted_detected_at":
-            update_clauses.append(f'T."{uc}" = COALESCE(T."{uc}", S."{uc}")')
+            update_clauses.append(f'T."{uc}" = COALESCE(T."{uc}", {s_expr})')
         elif table_name == "tickets" and c not in SCRUBBED_OVERWRITE_COLS:
             update_clauses.append(
-                f'T."{uc}" = CASE WHEN S."IS_SCRUBBED" THEN T."{uc}" ELSE S."{uc}" END'
+                f'T."{uc}" = CASE WHEN S."IS_SCRUBBED" AND NOT S."_ZP_HAS_UNSCRUBBED" THEN T."{uc}" ELSE {s_expr} END'
             )
         else:
-            update_clauses.append(f'T."{uc}" = S."{uc}"')
+            update_clauses.append(f'T."{uc}" = {s_expr}')
 
     up_pk = pk.upper()
     if table_name == "tickets":
-        agg_exprs: list[str] = [f'"{up_pk}"']
+        agg_exprs: list[str] = [
+            f'"{up_pk}"',
+            'BOOLOR_AGG(NOT COALESCE("IS_SCRUBBED", FALSE)) AS "_ZP_HAS_UNSCRUBBED"',
+        ]
         for c in safe_cols:
             if c == pk:
                 continue
@@ -93,7 +109,7 @@ def build_sf_merge_sql(
                 agg_exprs.append(f'MAX_BY("{uc}", "_ZP_SEQ") AS "{uc}"')
             else:
                 agg_exprs.append(
-                    f'MAX_BY("{uc}", IFF("{uc}" IS NULL, -1, IFF("IS_SCRUBBED", 0, 1)) * 1000000000000 + "_ZP_SEQ") AS "{uc}"'
+                    f'MAX_BY("{uc}", IFF(COALESCE("IS_SCRUBBED", FALSE), 0, 1) * 1000000000000 + "_ZP_SEQ") AS "{uc}"'
                 )
         using_sql = f'SELECT {", ".join(agg_exprs)} FROM {staging_table} GROUP BY "{up_pk}"'
     else:
@@ -103,7 +119,7 @@ def build_sf_merge_sql(
         )
 
     cols_sql = ", ".join(f'"{c.upper()}"' for c in safe_cols)
-    vals_sql = ", ".join(f'S."{c.upper()}"' for c in safe_cols)
+    vals_sql = ", ".join(_cast_expr(c, f'S."{c.upper()}"') for c in safe_cols)
     return (
         f"MERGE INTO {target_table} T "
         f"USING ({using_sql}) S "
@@ -194,6 +210,7 @@ class SnowflakeDestination:
         self._staging_tables: dict[str, str] = {}
         self._schemas: dict[str, pa.Schema] = {}
         self._ensured_cols: dict[str, set[str]] = {}
+        self._target_types: dict[str, dict[str, str]] = {}
         self._seq = 0
 
     def _fq(self, table_name: str) -> str:
@@ -210,7 +227,13 @@ class SnowflakeDestination:
             row = cur.fetchone()
         if not row or not row[0]:
             return SyncState()
-        return SyncState.from_dict(json.loads(row[0]))
+        try:
+            return SyncState.from_dict(json.loads(row[0]))
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(
+                f"Failed to parse Snowflake state JSON in '{self._fq(STATE_TABLE)}': {exc}. "
+                "Inspect/restore the state row or run with --full-refresh after clearing it."
+            ) from exc
 
     def save_state(self, state: SyncState) -> None:
         payload = json.dumps(state.to_dict(), sort_keys=True)
@@ -245,28 +268,34 @@ class SnowflakeDestination:
             if key not in self._ensured_cols:
                 cur.execute(f"CREATE {kind} IF NOT EXISTS {table_fq} ({', '.join(col_defs)})")
                 known: set[str] = set()
+                col_types: dict[str, str] = {}
                 if not is_temp:
-                    try:
-                        cur.execute(f"DESCRIBE TABLE {table_fq}")
-                        desc_rows = cur.fetchall() or []
-                        known = {
-                            str(r[0]).upper()
-                            for r in desc_rows
-                            if r and r[0]
-                        }
-                    except Exception:
-                        known = set()
+                    cur.execute(f"DESCRIBE TABLE {table_fq}")
+                    desc_rows = cur.fetchall() or []
+                    for r in desc_rows:
+                        if r and r[0]:
+                            cname = str(r[0]).upper()
+                            known.add(cname)
+                            if len(r) > 1 and r[1]:
+                                col_types[cname] = str(r[1]).upper()
                 if not known:
                     known = {_check_ident(f.name).upper() for f in schema}
+                if not is_temp:
+                    for f in schema:
+                        col_types.setdefault(_check_ident(f.name).upper(), _arrow_to_sf_type(f.type))
+                    self._target_types[key] = col_types
                 self._ensured_cols[key] = known
             known = self._ensured_cols[key]
             for f in schema:
                 col_upper = _check_ident(f.name).upper()
                 if col_upper not in known:
+                    sf_t = _arrow_to_sf_type(f.type)
                     cur.execute(
-                        f'ALTER TABLE {table_fq} ADD COLUMN IF NOT EXISTS "{col_upper}" {_arrow_to_sf_type(f.type)}'
+                        f'ALTER TABLE {table_fq} ADD COLUMN IF NOT EXISTS "{col_upper}" {sf_t}'
                     )
                     known.add(col_upper)
+                    if not is_temp:
+                        self._target_types.setdefault(key, {})[col_upper] = sf_t
 
     def ensure_empty_table(self, table_name: str, schema: pa.Schema) -> None:
         """Ensure an empty typed Snowflake table exists when a stream completes with no rows."""
@@ -328,7 +357,14 @@ class SnowflakeDestination:
         target_fq = self._fq(table_name)
         pk = TABLE_PRIMARY_KEYS[table_name]
         col_names = [f.name for f in schema]
-        merge_sql = build_sf_merge_sql(target_fq, stg_name, table_name, col_names, pk)
+        merge_sql = build_sf_merge_sql(
+            target_fq,
+            stg_name,
+            table_name,
+            col_names,
+            pk,
+            target_types=self._target_types.get(target_fq),
+        )
         try:
             with self.conn.cursor() as cur:
                 cur.execute(merge_sql)

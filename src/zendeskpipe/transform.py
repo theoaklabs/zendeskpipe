@@ -45,15 +45,28 @@ STRUCTURED_HISTORY_FIELDS = frozenset(
         "assignee_id",
         "organization_id",
         "requester_id",
+        "submitter_id",
         "brand_id",
         "ticket_form_id",
         "tags",
         "satisfaction_score",
         "satisfaction_probability",
+        "satisfaction_reason_code",
         "problem_id",
         "due_at",
         "custom_status_id",
         "sharing_agreement_id",
+        "schedule_id",
+        "sla_policy_id",
+        "has_incidents",
+        "allow_channelback",
+        "allow_attachments",
+        "followup_ids",
+        "linked_id",
+        "ticket_type_id",
+        "forum_topic_id",
+        "external_id",
+        "channel",
         "locale_id",
         "via_id",
         "is_public",
@@ -62,24 +75,32 @@ STRUCTURED_HISTORY_FIELDS = frozenset(
 )
 INT64_MIN = -(1 << 63)
 INT64_MAX = (1 << 63) - 1
+_MAX_JSON_DEPTH = 64
 
 
-def _sanitize_json_value(val: Any) -> Any:
-    """Recursively strip NUL bytes and convert non-finite floats (NaN/Inf) to None."""
+def _sanitize_json_value(val: Any, _depth: int = 0) -> Any:
+    """Recursively strip NUL bytes, convert non-finite floats to None, normalize keys/tuples/dates."""
+    if _depth > _MAX_JSON_DEPTH:
+        return strip_nul(str(val))
     if isinstance(val, str):
         return val.replace("\x00", "") if "\x00" in val else val
+    if isinstance(val, (datetime, date)):
+        return val.isoformat()
     if isinstance(val, float):
         return val if math.isfinite(val) else None
     if isinstance(val, dict):
-        return {_sanitize_json_value(k): _sanitize_json_value(v) for k, v in val.items()}
-    if isinstance(val, list):
-        return [_sanitize_json_value(item) for item in val]
+        return {
+            strip_nul(str(k)): _sanitize_json_value(v, _depth + 1)
+            for k, v in val.items()
+        }
+    if isinstance(val, (list, tuple)):
+        return [_sanitize_json_value(item, _depth + 1) for item in val]
     return val
 
 
 def safe_json_dumps(val: Any, *, sort_keys: bool = False) -> str:
     """Serialize RFC-8259 compliant JSON (no NUL bytes, no NaN/Infinity)."""
-    return json.dumps(_sanitize_json_value(val), sort_keys=sort_keys, allow_nan=False)
+    return json.dumps(_sanitize_json_value(val), sort_keys=sort_keys, allow_nan=False, default=str)
 
 
 def strip_nul(val: Any) -> Any:
@@ -829,20 +850,27 @@ def transform_ticket_event(
                 return fname in STRUCTURED_HISTORY_FIELDS
 
             def _touches_redacted_field(ev_child: dict[str, Any]) -> bool:
+                has_sibling = False
                 for ck in ev_child:
                     if ck in RESERVED_EVENT_KEYS or ck == "previous_value":
                         continue
+                    if ck == "type" and "event_type" not in ev_child:
+                        continue
+                    has_sibling = True
                     fname = strip_nul(str(ck))
                     if exclude_free_text and (fname == "custom_ticket_fields" or not _is_allowed_structured_field(fname)):
                         return True
                     if hash_user_pii and fname in PII_HISTORY_FIELDS:
                         return True
-                return False
+                # Standalone previous_value with no sibling field fails closed.
+                return not has_sibling
 
             child_touches_redacted = (exclude_free_text or hash_user_pii) and _touches_redacted_field(child)
 
             for key, val in child.items():
                 if key in RESERVED_EVENT_KEYS:
+                    continue
+                if key == "type" and "event_type" not in child:
                     continue
                 field_name = strip_nul(str(key))
                 fid = parse_int(field_name)
@@ -858,14 +886,14 @@ def transform_ticket_event(
                     )
                 elif (exclude_free_text or hash_user_pii) and field_name == "previous_value":
                     if isinstance(val, dict):
-                        cleaned_prev = {}
+                        cleaned_prev: dict[str, Any] = {}
                         for pk, pv in val.items():
-                            pk_s = str(pk)
+                            pk_s = strip_nul(str(pk))
                             if hash_user_pii and pk_s in PII_HISTORY_FIELDS:
                                 continue
                             if exclude_free_text and pk_s != "custom_ticket_fields" and not _is_allowed_structured_field(pk_s):
                                 continue
-                            cleaned_prev[pk] = pv
+                            cleaned_prev[pk_s] = pv
                         if exclude_free_text and "custom_ticket_fields" in cleaned_prev:
                             filt_cf = _filter_custom_field_container(cleaned_prev["custom_ticket_fields"])
                             if filt_cf is None:
@@ -875,7 +903,7 @@ def transform_ticket_event(
                         new_val = safe_json_dumps(cleaned_prev, sort_keys=True)
                     elif child_touches_redacted:
                         new_val = None
-                    elif isinstance(val, list):
+                    elif isinstance(val, (list, tuple)):
                         new_val = safe_json_dumps(val, sort_keys=True)
                     elif val is None:
                         new_val = None
@@ -997,11 +1025,16 @@ def transform_organization(
     }
 
 
-def transform_group(raw: dict[str, Any], *, synced_at: datetime) -> dict[str, Any]:
+def transform_group(
+    raw: dict[str, Any],
+    *,
+    synced_at: datetime,
+    exclude_free_text: bool = False,
+) -> dict[str, Any]:
     return {
         "group_id": parse_int(raw.get("id")),
         "name": strip_nul(raw.get("name")),
-        "description": strip_nul(raw.get("description")),
+        "description": None if exclude_free_text else strip_nul(raw.get("description")),
         "is_public": parse_bool(raw.get("is_public")),
         "is_default": parse_bool(raw.get("default")),
         "is_deleted": parse_bool(raw.get("deleted")),

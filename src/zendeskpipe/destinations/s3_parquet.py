@@ -186,23 +186,42 @@ class S3ParquetDestination:
         if not incoming_by_part:
             return
 
-        # Cross-partition relocation for rows missing created_at (or scrubbed tickets).
+        # Cross-partition relocation for rows missing their primary partition timestamp (or scrubbed tickets).
         if is_partitioned:
-            fallback_pks: dict[Any, str] = {}
+            # Remove leftover 0-row year=unknown/month=unknown stub once any real partition arrives.
+            if any(pkey and pkey != "year=unknown/month=unknown" for pkey in incoming_by_part):
+                unk_stub = self._object_path(f"{table_name}/year=unknown/month=unknown/part-00000.parquet")
+                try:
+                    info = self.fs.get_file_info(unk_stub)
+                    if info.type == pafs.FileType.File:
+                        with self.fs.open_input_file(unk_stub) as fh:
+                            if pq.read_metadata(fh).num_rows == 0:
+                                self.fs.delete_file(unk_stub)
+                except OSError:
+                    pass
+
+            def _missing_primary_ts(r: dict[str, Any]) -> bool:
+                if table_name == "ticket_metric_events":
+                    return r.get("event_time") is None
+                return r.get("created_at") is None
+
+            fallback_pks: dict[Any, set[str]] = {}
             for pkey, part_rows in incoming_by_part.items():
                 for row in part_rows:
-                    if row.get(pk) is None:
+                    rv = row.get(pk)
+                    if rv is None:
                         continue
                     needs_scan = (
-                        (table_name == "tickets" and (bool(row.get("is_scrubbed")) or row.get("created_at") is None))
-                        or (table_name != "tickets" and row.get("created_at") is None)
+                        (table_name == "tickets" and (bool(row.get("is_scrubbed")) or _missing_primary_ts(row)))
+                        or (table_name != "tickets" and _missing_primary_ts(row))
                         or pkey == "year=unknown/month=unknown"
                     )
                     if needs_scan:
-                        fallback_pks[row[pk]] = pkey
+                        fallback_pks.setdefault(rv, set()).add(pkey)
 
             if fallback_pks:
-                # 1. Relocate fallback rows when the same PK also arrived in another partition this run.
+                # 1. Relocate fallback rows ONLY when the same PK also arrived with a real primary
+                # timestamp in another partition this run.
                 incoming_pk_home: dict[Any, str] = {}
                 for pkey, part_rows in sorted(incoming_by_part.items()):
                     if pkey == "year=unknown/month=unknown":
@@ -211,28 +230,31 @@ class S3ParquetDestination:
                         rk = r.get(pk)
                         if rk is None:
                             continue
-                        if rk in fallback_pks and fallback_pks[rk] == pkey:
+                        if _missing_primary_ts(r):
                             continue
                         if table_name == "tickets" and bool(r.get("is_scrubbed")):
                             continue
                         incoming_pk_home.setdefault(rk, pkey)
 
                 for k, home_pkey in incoming_pk_home.items():
-                    if k not in fallback_pks or fallback_pks[k] == home_pkey:
+                    src_pkeys = fallback_pks.pop(k, None)
+                    if not src_pkeys:
                         continue
-                    src_pkey = fallback_pks.pop(k)
-                    src_rows = incoming_by_part.get(src_pkey, [])
-                    kept_src: list[dict[str, Any]] = []
                     relocated: list[dict[str, Any]] = []
-                    for r in src_rows:
-                        if r.get(pk) == k:
-                            relocated.append(r)
+                    for src_pkey in sorted(src_pkeys):
+                        if src_pkey == home_pkey:
+                            continue
+                        src_rows = incoming_by_part.get(src_pkey, [])
+                        kept_src: list[dict[str, Any]] = []
+                        for r in src_rows:
+                            if r.get(pk) == k:
+                                relocated.append(r)
+                            else:
+                                kept_src.append(r)
+                        if kept_src:
+                            incoming_by_part[src_pkey] = kept_src
                         else:
-                            kept_src.append(r)
-                    if kept_src:
-                        incoming_by_part[src_pkey] = kept_src
-                    else:
-                        incoming_by_part.pop(src_pkey, None)
+                            incoming_by_part.pop(src_pkey, None)
                     if relocated:
                         incoming_by_part.setdefault(home_pkey, []).extend(relocated)
 
@@ -256,27 +278,27 @@ class S3ParquetDestination:
                             pk_tbl = pq.read_table(fh, columns=[pk])
                     except Exception:
                         continue
-                    found = {
-                        k
-                        for k in (set(pk_tbl.column(pk).to_pylist()) & set(fallback_pks.keys()))
-                        if fallback_pks[k] != existing_pkey
-                    }
+                    disk_pks = set(pk_tbl.column(pk).to_pylist())
+                    found = [k for k in (disk_pks & set(fallback_pks.keys()))]
                     if not found:
                         continue
                     relocated_disk: list[dict[str, Any]] = []
-                    for k in list(found):
-                        src_pkey = fallback_pks.pop(k)
-                        src_rows = incoming_by_part.get(src_pkey, [])
-                        kept_src = []
-                        for r in src_rows:
-                            if r.get(pk) == k:
-                                relocated_disk.append(r)
+                    for k in found:
+                        src_pkeys = fallback_pks.pop(k, set())
+                        for src_pkey in sorted(src_pkeys):
+                            if src_pkey == existing_pkey:
+                                continue
+                            src_rows = incoming_by_part.get(src_pkey, [])
+                            kept_src = []
+                            for r in src_rows:
+                                if r.get(pk) == k:
+                                    relocated_disk.append(r)
+                                else:
+                                    kept_src.append(r)
+                            if kept_src:
+                                incoming_by_part[src_pkey] = kept_src
                             else:
-                                kept_src.append(r)
-                        if kept_src:
-                            incoming_by_part[src_pkey] = kept_src
-                        else:
-                            incoming_by_part.pop(src_pkey, None)
+                                incoming_by_part.pop(src_pkey, None)
                     if relocated_disk:
                         incoming_by_part.setdefault(existing_pkey, []).extend(relocated_disk)
 
