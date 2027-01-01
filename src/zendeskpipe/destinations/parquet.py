@@ -122,28 +122,35 @@ class ParquetDestination:
         base_schema = self._schemas.get(table_name)
         is_partitioned = self.partition_by_month and table_name in PARTITIONED_TABLES
 
-        # Guard legacy unpartitioned root file: fail closed on read error, delete only if 0-row stub.
+        # Guard legacy unpartitioned root files: two-pass fail-closed, delete only 0-row part-00000.parquet.
         if is_partitioned and any(pkey for pkey in table_dirty):
-            root_stub = self._target_file(table_name, "")
-            if root_stub.exists():
-                try:
-                    root_rows = pq.read_metadata(root_stub).num_rows
-                except Exception as exc:
-                    raise RuntimeError(
-                        f"Cannot inspect existing unpartitioned file '{root_stub}' before switching "
-                        f"to --partition-by-month ({exc}). Refusing to delete it automatically; "
-                        "inspect or remove it manually, or use a separate --output-dir."
-                    ) from exc
-                if root_rows > 0:
-                    raise ValueError(
-                        f"Refusing to delete populated unpartitioned file '{root_stub}' "
-                        f"({root_rows:,} rows) when switching to --partition-by-month. "
-                        "Use a separate --output-dir or clear the table directory and run --full-refresh."
-                    )
-                try:
-                    root_stub.unlink()
-                except OSError:
-                    pass
+            tbl_dir = self.output_dir / table_name
+            if tbl_dir.exists():
+                empty_root_stub: Path | None = None
+                for root_file in sorted(tbl_dir.glob("*.parquet")):
+                    if not root_file.is_file():
+                        continue
+                    try:
+                        root_rows = pq.read_metadata(root_file).num_rows
+                    except Exception as exc:
+                        raise RuntimeError(
+                            f"Cannot inspect existing unpartitioned file '{root_file}' before switching "
+                            f"to --partition-by-month ({exc}). Refusing to delete it automatically; "
+                            "inspect or remove it manually, or use a separate --output-dir."
+                        ) from exc
+                    if root_rows > 0:
+                        raise ValueError(
+                            f"Refusing to delete populated unpartitioned file '{root_file}' "
+                            f"({root_rows:,} rows) when switching to --partition-by-month. "
+                            "Use a separate --output-dir or clear the table directory and run --full-refresh."
+                        )
+                    if root_file.name == "part-00000.parquet":
+                        empty_root_stub = root_file
+                if empty_root_stub is not None:
+                    try:
+                        empty_root_stub.unlink()
+                    except OSError:
+                        pass
 
         # Guard reverse switch (--partition-by-month -> --no-partition-by-month) against duplicates.
         # Two-pass: validate all partitions before removing any 0-row stubs.
@@ -151,7 +158,7 @@ class ParquetDestination:
             tbl_dir = self.output_dir / table_name
             if tbl_dir.exists():
                 empty_stubs: list[Path] = []
-                for ep in sorted(tbl_dir.glob("year=*/month=*/*.parquet")):
+                for ep in sorted(tbl_dir.glob("year=*/month=*/**/*.parquet")):
                     if not ep.is_file():
                         continue
                     try:
@@ -173,11 +180,13 @@ class ParquetDestination:
                         ep.unlink()
                     except OSError:
                         pass
-                    for parent_dir in (ep.parent, ep.parent.parent):
+                    cur = ep.parent
+                    while cur != tbl_dir and cur.is_relative_to(tbl_dir):
                         try:
-                            parent_dir.rmdir()
+                            cur.rmdir()
                         except OSError:
-                            pass
+                            break
+                        cur = cur.parent
 
         # Load staged rows in global arrival order (chunk_seq encoded in stage filename suffix)
         # so multi-partition fallback relocation never reverses chunk arrival order.

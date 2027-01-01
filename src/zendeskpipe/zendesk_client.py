@@ -222,7 +222,7 @@ class ZendeskClient:
 
     def _enforce_same_host(self, url: str) -> str:
         """Guarantee every outbound call stays strictly on https://{subdomain}.zendesk.com."""
-        if url.startswith("/"):
+        if url.startswith("/") and not url.startswith("//"):
             return f"{self.base_url}{url.split('#', 1)[0]}"
         parsed = urlparse(url)
         host = (parsed.hostname or "").lower()
@@ -230,7 +230,8 @@ class ZendeskClient:
             port = parsed.port
         except ValueError:
             port = -1
-        has_userinfo = bool(parsed.username or parsed.password)
+        has_userinfo = "@" in parsed.netloc
+        path_part = f"{parsed.path};{parsed.params}" if parsed.params else parsed.path
         if (
             parsed.scheme != "https"
             or host != self.expected_host
@@ -239,7 +240,7 @@ class ZendeskClient:
         ):
             # Rewrite API-supplied pagination links safely onto our configured base URL.
             if parsed.path.startswith("/api/v2/"):
-                rebuilt = f"{self.base_url}{parsed.path}"
+                rebuilt = f"{self.base_url}{path_part}"
                 if parsed.query:
                     rebuilt = f"{rebuilt}?{parsed.query}"
                 return rebuilt
@@ -248,7 +249,7 @@ class ZendeskClient:
                 f"(expected '{self.expected_host}')."
             )
         if port == 443 or parsed.fragment:
-            rebuilt = f"{self.base_url}{parsed.path}"
+            rebuilt = f"{self.base_url}{path_part}"
             if parsed.query:
                 rebuilt = f"{rebuilt}?{parsed.query}"
             return rebuilt
@@ -562,14 +563,19 @@ class ZendeskClient:
             data, headers = self._request_json(url, limiter=self.limiter_20rpm)
             items = data.get("tickets") if isinstance(data.get("tickets"), list) else []
             metric_sets = data.get("metric_sets") if isinstance(data.get("metric_sets"), list) else []
-            next_cursor = data.get("after_cursor")
+            raw_cursor = data.get("after_cursor")
+            next_cursor = (
+                str(raw_cursor)
+                if (isinstance(raw_cursor, (str, int)) and not isinstance(raw_cursor, bool) and str(raw_cursor))
+                else None
+            )
             eos = bool(data.get("end_of_stream"))
             hit_cap = max_pages is not None and pages >= max_pages
             is_final = eos or not next_cursor or next_cursor in seen_cursors or hit_cap
             yield IncrementalPage(
                 items=items,
                 metric_sets=metric_sets,
-                after_cursor=str(next_cursor) if next_cursor else None,
+                after_cursor=next_cursor,
                 end_of_stream=eos,
                 is_final=is_final,
                 rate_limit=headers.get("X-Rate-Limit"),
@@ -608,13 +614,18 @@ class ZendeskClient:
             pages += 1
             data, headers = self._request_json(url, limiter=self.limiter_20rpm)
             items = data.get("users") if isinstance(data.get("users"), list) else []
-            next_cursor = data.get("after_cursor")
+            raw_cursor = data.get("after_cursor")
+            next_cursor = (
+                str(raw_cursor)
+                if (isinstance(raw_cursor, (str, int)) and not isinstance(raw_cursor, bool) and str(raw_cursor))
+                else None
+            )
             eos = bool(data.get("end_of_stream"))
             hit_cap = max_pages is not None and pages >= max_pages
             is_final = eos or not next_cursor or next_cursor in seen_cursors or hit_cap
             yield IncrementalPage(
                 items=items,
-                after_cursor=str(next_cursor) if next_cursor else None,
+                after_cursor=next_cursor,
                 end_of_stream=eos,
                 is_final=is_final,
                 rate_limit=headers.get("X-Rate-Limit"),
@@ -662,12 +673,12 @@ class ZendeskClient:
                     end_time = _parse_iso_to_epoch(raw_end_time)
             eos = data.get("end_of_stream") is True
             next_page = data.get("next_page")
+            hit_cap = max_pages is not None and pages >= max_pages
             next_page_str = (
                 self._enforce_same_host(next_page)
-                if (not eos and isinstance(next_page, str) and next_page)
+                if (not eos and not hit_cap and isinstance(next_page, str) and next_page)
                 else None
             )
-            hit_cap = max_pages is not None and pages >= max_pages
 
             stop = False
             next_url: str | None = None
@@ -769,7 +780,7 @@ class ZendeskClient:
     ) -> Iterator[IncrementalPage]:
         # start_time filters created_at only; apply 7-day lookback after completed runs
         # to catch late offered->good edits without livelocking incomplete/budget-stopped runs.
-        if next_link:
+        if isinstance(next_link, str) and next_link:
             url: str | None = self._enforce_same_host(next_link)
         else:
             if start_time > 0 and apply_lookback:

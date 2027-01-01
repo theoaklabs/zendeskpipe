@@ -410,12 +410,18 @@ class SnowflakeDestination:
             self._ensured_cols.pop(stg_name, None)
 
     def close(self) -> None:
-        for stg_name in list(self._staging_tables.values()):
-            try:
-                with self.conn.cursor() as cur:
-                    cur.execute(f"DROP TABLE IF EXISTS {stg_name}")
-            except Exception:
-                pass
-        self._staging_tables.clear()
-        if self._owns_conn:
-            self.conn.close()
+        try:
+            for stg_name in list(self._staging_tables.values()):
+                try:
+                    with self.conn.cursor() as cur:
+                        cur.execute(f"DROP TABLE IF EXISTS {stg_name}")
+                except Exception:
+                    pass
+        finally:
+            self._staging_tables.clear()
+            if getattr(self, "_owns_conn", False) and callable(getattr(self.conn, "close", None)):
+                self._owns_conn = False
+                try:
+                    self.conn.close()
+                except Exception:
+                    pass

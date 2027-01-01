@@ -69,8 +69,12 @@ class SyncState:
         return entry
 
     def get_field_column_map(self, source_key: str) -> dict[str, str]:
-        fmap = self.source_entry(source_key).get("field_column_map")
-        return fmap if isinstance(fmap, dict) else {}
+        entry = self.source_entry(source_key)
+        fmap = entry.get("field_column_map")
+        if not isinstance(fmap, dict):
+            fmap = {}
+            entry["field_column_map"] = fmap
+        return fmap
 
     def get_stream(self, source_key: str, stream_name: str) -> dict[str, Any]:
         streams = self.source_entry(source_key)["streams"]

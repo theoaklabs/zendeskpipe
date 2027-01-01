@@ -187,7 +187,7 @@ def run_audit(
 
     if total_tickets > 50_000 or (active_30d is not None and active_30d > 50_000):
         explore_cap_status = "EXCEEDED"
-    elif raw_total_tickets is None:
+    elif raw_total_tickets is None or active_30d is None:
         explore_cap_status = "UNKNOWN"
     else:
         explore_cap_status = "OK"

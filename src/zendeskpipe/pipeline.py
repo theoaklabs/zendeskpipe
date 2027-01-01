@@ -278,6 +278,8 @@ def run_sync(
         source_entry.pop("initial_start_epoch", None)
         source_entry.pop("initial_start_tier", None)
         source_entry.pop("initial_since_days", None)
+        if not has_active_checkpoints:
+            source_entry.pop("checkpoint_tier", None)
         default_start_epoch = (
             max(0, now_epoch - effective_since_days * 86400)
             if effective_since_days is not None

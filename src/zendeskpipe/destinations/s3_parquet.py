@@ -154,39 +154,45 @@ class S3ParquetDestination:
         base_schema = self._schemas.get(table_name)
         is_partitioned = self.partition_by_month and table_name in PARTITIONED_TABLES
 
-        # Guard legacy unpartitioned root file: fail closed on read error, delete only if 0-row stub.
+        # Guard legacy unpartitioned root files: two-pass fail-closed, delete only 0-row part-00000.parquet.
         if is_partitioned and any(pkey for pkey in table_dirty):
-            root_stub = self._object_path(f"{table_name}/part-00000.parquet")
-            root_exists = False
+            tbl_prefix = self._object_path(table_name)
             try:
-                info = self.fs.get_file_info(root_stub)
-                root_exists = info.type == pafs.FileType.File
+                root_infos = self.fs.get_file_info(
+                    pafs.FileSelector(tbl_prefix, recursive=False, allow_not_found=True)
+                )
             except FileNotFoundError:
-                root_exists = False
+                root_infos = []
             except OSError as exc:
                 raise RuntimeError(
-                    f"Cannot inspect existing unpartitioned object '{root_stub}' before switching "
+                    f"Cannot list existing objects under '{tbl_prefix}' before switching "
                     f"to --partition-by-month ({exc}). Refusing to proceed automatically; "
                     "retry or use a separate --s3-uri prefix."
                 ) from exc
-            if root_exists:
+            empty_root_stub: str | None = None
+            for info in sorted(root_infos, key=lambda i: i.path):
+                if info.type != pafs.FileType.File or not info.path.endswith(".parquet"):
+                    continue
                 try:
-                    with self.fs.open_input_file(root_stub) as fh:
+                    with self.fs.open_input_file(info.path) as fh:
                         root_rows = pq.read_metadata(fh).num_rows
                 except Exception as exc:
                     raise RuntimeError(
-                        f"Cannot inspect existing unpartitioned object '{root_stub}' before switching "
+                        f"Cannot inspect existing unpartitioned object '{info.path}' before switching "
                         f"to --partition-by-month ({exc}). Refusing to delete it automatically; "
                         "inspect or remove it manually, or use a separate --s3-uri prefix."
                     ) from exc
                 if root_rows > 0:
                     raise ValueError(
-                        f"Refusing to delete populated unpartitioned file '{root_stub}' "
+                        f"Refusing to delete populated unpartitioned file '{info.path}' "
                         f"({root_rows:,} rows) when switching to --partition-by-month. "
                         "Use a separate --s3-uri prefix or clear the table prefix and run --full-refresh."
                     )
+                if info.path.endswith("/part-00000.parquet") or info.path == f"{table_name}/part-00000.parquet":
+                    empty_root_stub = info.path
+            if empty_root_stub is not None:
                 try:
-                    self.fs.delete_file(root_stub)
+                    self.fs.delete_file(empty_root_stub)
                 except OSError:
                     pass
 
@@ -347,7 +353,13 @@ class S3ParquetDestination:
                 for info in sorted(infos, key=lambda i: i.path):
                     if info.type != pafs.FileType.File or not info.path.endswith("/part-00000.parquet"):
                         continue
-                    rel_part = info.path[len(table_path) :].strip("/")
+                    table_prefix_norm = table_path.strip("/") + "/"
+                    info_norm = info.path.lstrip("/")
+                    rel_part = (
+                        info_norm[len(table_prefix_norm) :].strip("/")
+                        if info_norm.startswith(table_prefix_norm)
+                        else info_norm.strip("/")
+                    )
                     if "/" not in rel_part:
                         continue
                     existing_pkey = rel_part.rsplit("/", 1)[0]

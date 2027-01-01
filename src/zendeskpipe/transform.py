@@ -283,7 +283,9 @@ class FieldCatalog:
             fid_raw = f.get("id")
             if fid_raw is None:
                 continue
-            fid = int(fid_raw)
+            fid = parse_int(fid_raw)
+            if fid is None:
+                continue
             fid_key = str(fid)
             title = strip_nul(str(f.get("title") or fid_key))
             ftype = str(f.get("type") or "text").lower()

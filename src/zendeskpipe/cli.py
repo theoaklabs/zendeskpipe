@@ -28,13 +28,13 @@ def _redact_secrets(message: str, extra_secrets: list[str | None] | None = None)
     # Redact URI userinfo passwords including unencoded '@' inside password (match up to last '@' before host).
     if "://" in text:
         text = re.sub(
-            r"(?<![a-zA-Z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]*://[^:@/\s]+:)([^/\s]+)(@)",
+            r"(?<![a-zA-Z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]*://[^:@/\s]*:)([^/\s]+)(@)",
             r"\1***\3",
             text,
         )
     # Redact key=value password patterns (quoted, doubled-quote, escaped outer quote, multiline, unterminated tail).
     text = re.sub(
-        r"""(?is)(password\s*=\s*)(?:'(?:''|\\.|[^'\\])*\\?(?:'|\Z)|"(?:""|\\.|[^"\\])*\\?(?:"|\Z)|\\'(?:\\[^']|[^'\\])*\\?(?:\\'|\Z)|\\"(?:\\[^"]|[^"\\])*\\?(?:\\"|\Z)|[^\s&;"']+)""",
+        r"""(?is)(password\s*=\s*)(?:'(?:''|\\.|[^'\\])*\\?(?:'|\Z)|"(?:""|\\.|[^"\\])*\\?(?:"|\Z)|\\'(?:[^'\\]|\\(?:\\(?:\\(?:\\|')|[^'\\])|[^'\\]))*(?:\\'|'|\\{0,3}\Z)|\\"(?:[^"\\]|\\(?:\\(?:\\(?:\\|")|[^"\\])|[^"\\]))*(?:\\"|["]|\\{0,3}\Z)|[^\s&;"']+)""",
         r"\1***",
         text,
     )
