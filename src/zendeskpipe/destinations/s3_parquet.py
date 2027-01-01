@@ -202,10 +202,13 @@ class S3ParquetDestination:
                     f"Cannot list existing objects under '{tbl_prefix}' before switching "
                     f"to --no-partition-by-month ({exc}). Use a separate --s3-uri prefix."
                 ) from exc
+            prefix_slash = tbl_prefix.rstrip("/") + "/"
+            empty_stubs: list[str] = []
             for info in infos:
                 if info.type != pafs.FileType.File:
                     continue
-                if "/year=" not in info.path or "/month=" not in info.path or not info.path.endswith(".parquet"):
+                rel = info.path[len(prefix_slash) :] if info.path.startswith(prefix_slash) else info.path
+                if not (rel.startswith("year=") and "/month=" in rel and rel.endswith(".parquet")):
                     continue
                 try:
                     with self.fs.open_input_file(info.path) as fh:
@@ -221,8 +224,10 @@ class S3ParquetDestination:
                         f"in-place because partitioned object '{info.path}' contains {p_rows:,} existing row(s). "
                         "Use a separate --s3-uri prefix or clear the table prefix and run --full-refresh."
                     )
+                empty_stubs.append(info.path)
+            for obj_path in empty_stubs:
                 try:
-                    self.fs.delete_file(info.path)
+                    self.fs.delete_file(obj_path)
                 except OSError:
                     pass
 

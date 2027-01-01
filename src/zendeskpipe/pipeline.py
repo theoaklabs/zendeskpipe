@@ -251,12 +251,24 @@ def run_sync(
             )
         )
     )
+    is_free_over_paid = (
+        not config.full_refresh
+        and has_active_checkpoints
+        and entitlements.tier == "free"
+        and bool(persisted_tier)
+        and persisted_tier != "free"
+    )
     if can_reuse_persisted:
         effective_since_days = persisted_since_days if has_persisted_since_int else config.since_days
         default_start_epoch = int(persisted_start)
     else:
         effective_since_days = config.since_days
-        if entitlements.tier == "free" and effective_since_days is None and not config.full_refresh:
+        if (
+            entitlements.tier == "free"
+            and not is_free_over_paid
+            and effective_since_days is None
+            and not config.full_refresh
+        ):
             effective_since_days = 30
             print(
                 "[ZendeskPipe] Free Sandbox default: applying --since-days 30 for fast <60s evaluation.",
@@ -285,9 +297,11 @@ def run_sync(
 
     def _mark_sync_in_progress() -> None:
         if not truncated:
+            source_entry["checkpoint_tier"] = effective_state_tier
+            if is_free_over_paid and not can_reuse_persisted:
+                return
             source_entry["initial_start_epoch"] = default_start_epoch
             source_entry["initial_start_tier"] = effective_state_tier
-            source_entry["checkpoint_tier"] = effective_state_tier
             if persist_since is not None:
                 source_entry["initial_since_days"] = persist_since
             else:

@@ -787,7 +787,8 @@ class ZendeskClient:
             meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
             links = data.get("links") if isinstance(data.get("links"), dict) else {}
             has_more = bool(meta.get("has_more"))
-            next_page_link = str(links["next"]) if links.get("next") else None
+            raw_next = str(links["next"]) if (has_more and links.get("next")) else None
+            next_page_link = self._enforce_same_host(raw_next) if raw_next else None
             hit_cap = max_pages is not None and pages >= max_pages
             is_final = (not has_more) or (not next_page_link) or (next_page_link in seen) or hit_cap
             resume_after = next_page_link if (has_more and next_page_link and next_page_link not in seen) else None

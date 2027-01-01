@@ -180,8 +180,17 @@ class BigQueryDestination:
         self.project = _check_bq_project(project)
         self.dataset = _check_bq_ident(dataset)
         self.location = location
+        self._owns_client = client is None
         self.client = client if client is not None else bigquery.Client(project=self.project, location=location)
-        self._ensure_dataset()
+        try:
+            self._ensure_dataset()
+        except BaseException:
+            if self._owns_client and callable(getattr(self.client, "close", None)):
+                try:
+                    self.client.close()
+                except Exception:
+                    pass
+            raise
         self._staging_tables: dict[str, str] = {}
         self._schemas: dict[str, pa.Schema] = {}
         self._target_types: dict[str, dict[str, str]] = {}
@@ -330,3 +339,8 @@ class BigQueryDestination:
             except Exception:
                 pass
         self._staging_tables.clear()
+        if getattr(self, "_owns_client", False) and callable(getattr(self.client, "close", None)):
+            try:
+                self.client.close()
+            except Exception:
+                pass

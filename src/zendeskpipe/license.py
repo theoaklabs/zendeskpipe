@@ -58,7 +58,7 @@ TIER_MATRIX: dict[str, dict[str, object]] = {
 }
 
 
-SUBDOMAIN_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+SUBDOMAIN_LABEL_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 
 
 def normalize_subdomain(raw: str | None) -> str:

@@ -146,9 +146,11 @@ class ParquetDestination:
                     pass
 
         # Guard reverse switch (--partition-by-month -> --no-partition-by-month) against duplicates.
+        # Two-pass: validate all partitions before removing any 0-row stubs.
         if not is_partitioned and table_name in PARTITIONED_TABLES:
             tbl_dir = self.output_dir / table_name
             if tbl_dir.exists():
+                empty_stubs: list[Path] = []
                 for ep in sorted(tbl_dir.glob("year=*/month=*/part-*.parquet")):
                     if not ep.is_file():
                         continue
@@ -165,10 +167,17 @@ class ParquetDestination:
                             f"in-place because partitioned file '{ep}' contains {p_rows:,} existing row(s). "
                             "Use a separate --output-dir or clear the table directory and run --full-refresh."
                         )
+                    empty_stubs.append(ep)
+                for ep in empty_stubs:
                     try:
                         ep.unlink()
                     except OSError:
                         pass
+                    for parent_dir in (ep.parent, ep.parent.parent):
+                        try:
+                            parent_dir.rmdir()
+                        except OSError:
+                            pass
 
         # Load staged rows in global arrival order (chunk_seq encoded in stage filename suffix)
         # so multi-partition fallback relocation never reverses chunk arrival order.

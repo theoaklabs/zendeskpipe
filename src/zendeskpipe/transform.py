@@ -13,7 +13,7 @@ from typing import Any
 
 import pyarrow as pa
 
-SAFE_CF_COL_RE = re.compile(r"^cf_[a-z0-9_]{1,60}$")
+SAFE_CF_COL_RE = re.compile(r"\Acf_[a-z0-9_]{1,60}\Z")
 RESERVED_EVENT_KEYS = frozenset(
     {"id", "via", "via_reference_id", "event_type", "added_tags", "removed_tags"}
 )

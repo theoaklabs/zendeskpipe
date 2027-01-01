@@ -27,9 +27,9 @@ def _redact_secrets(message: str, extra_secrets: list[str | None] | None = None)
     text = str(message)
     # Redact URI userinfo passwords including unencoded '@' inside password (match up to last '@' before host).
     text = re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:@/\s]+:)([^/\s]+)(@)", r"\1***\3", text)
-    # Redact key=value password patterns including single- or double-quoted libpq values (with escapes/unterminated tail).
+    # Redact key=value password patterns including single- or double-quoted libpq values (with escapes/newlines/unterminated tail).
     text = re.sub(
-        r"""(?i)(password\s*=\s*)(?:'(?:\\.|[^'\\])*(?:'|\Z)|"(?:\\.|[^"\\])*(?:"|\Z)|[^\s&;"']+)""",
+        r"""(?is)(password\s*=\s*)(?:'(?:\\.|[^'\\])*\\?(?:'|\Z)|"(?:\\.|[^"\\])*\\?(?:"|\Z)|[^\s&;"']+)""",
         r"\1***",
         text,
     )
