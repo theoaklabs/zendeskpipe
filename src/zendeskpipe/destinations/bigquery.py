@@ -23,9 +23,11 @@ from zendeskpipe.state import SyncState
 from zendeskpipe.transform import TABLE_PRIMARY_KEYS
 
 STATE_TABLE = "_zendeskpipe_state"
-BQ_IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,127}$")
-BQ_PROJECT_RE = re.compile(r"^(?:[a-zA-Z0-9.-]+:)?[a-zA-Z0-9_-]{1,128}$")
-BQ_REF_PART_RE = re.compile(r"^[a-zA-Z0-9_-]{1,128}$")
+BQ_IDENT_RE = re.compile(r"\A[a-zA-Z_][a-zA-Z0-9_]{0,127}\Z")
+BQ_PROJECT_RE = re.compile(
+    r"\A(?:[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?:)?[a-zA-Z0-9_-]{1,128}\Z"
+)
+BQ_REF_PART_RE = re.compile(r"\A[a-zA-Z0-9_-]{1,128}\Z")
 
 
 def _check_bq_ident(name: str) -> str:
@@ -323,5 +325,8 @@ class BigQueryDestination:
 
     def close(self) -> None:
         for ref in list(self._staging_tables.values()):
-            self.client.delete_table(ref, not_found_ok=True)
+            try:
+                self.client.delete_table(ref, not_found_ok=True)
+            except Exception:
+                pass
         self._staging_tables.clear()

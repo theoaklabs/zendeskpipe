@@ -195,14 +195,6 @@ def run_sync(
     if config.full_refresh:
         state.reset_source(source_key)
 
-    effective_since_days = config.since_days
-    if entitlements.tier == "free" and effective_since_days is None and not config.full_refresh:
-        effective_since_days = 30
-        print(
-            "[ZendeskPipe] Free Sandbox default: applying --since-days 30 for fast <60s evaluation.",
-            file=sys.stderr,
-        )
-
     source_entry = state.source_entry(source_key)
     persisted_start = source_entry.get("initial_start_epoch")
     persisted_tier = source_entry.get("checkpoint_tier") or source_entry.get("initial_start_tier")
@@ -260,8 +252,16 @@ def run_sync(
         )
     )
     if can_reuse_persisted:
+        effective_since_days = persisted_since_days if has_persisted_since_int else config.since_days
         default_start_epoch = int(persisted_start)
     else:
+        effective_since_days = config.since_days
+        if entitlements.tier == "free" and effective_since_days is None and not config.full_refresh:
+            effective_since_days = 30
+            print(
+                "[ZendeskPipe] Free Sandbox default: applying --since-days 30 for fast <60s evaluation.",
+                file=sys.stderr,
+            )
         # Clear any stale initial_start_epoch (e.g. Free Sandbox -> Paid upgrade or explicit --since-days).
         source_entry.pop("initial_start_epoch", None)
         source_entry.pop("initial_start_tier", None)
@@ -277,12 +277,17 @@ def run_sync(
         if (can_reuse_persisted and has_persisted_since_int)
         else effective_since_days
     )
+    effective_state_tier = (
+        persisted_tier
+        if (entitlements.tier == "free" and persisted_tier and persisted_tier != "free")
+        else entitlements.tier
+    )
 
     def _mark_sync_in_progress() -> None:
         if not truncated:
             source_entry["initial_start_epoch"] = default_start_epoch
-            source_entry["initial_start_tier"] = entitlements.tier
-            source_entry["checkpoint_tier"] = entitlements.tier
+            source_entry["initial_start_tier"] = effective_state_tier
+            source_entry["checkpoint_tier"] = effective_state_tier
             if persist_since is not None:
                 source_entry["initial_since_days"] = persist_since
             else:
@@ -863,15 +868,22 @@ def run_sync(
     if child_capped:
         truncated = True
 
-    # Clear initial_start_epoch on non-partial completion while keeping checkpoint_tier
-    # so upgrading from a completed/truncated Free Sandbox run to a paid tier resets cleanly.
-    source_entry.pop("initial_start_epoch", None)
-    source_entry.pop("initial_start_tier", None)
-    source_entry.pop("initial_since_days", None)
+    # Clear initial_start_epoch only on non-truncated completion (preserving frozen partial
+    # metadata and paid checkpoint_tier when a run exits 2 on ticket cap or child page cap).
     final_streams = source_entry.get("streams") if isinstance(source_entry.get("streams"), dict) else {}
-    if any(_stream_has_checkpoint(st) for st in final_streams.values()):
-        source_entry["checkpoint_tier"] = entitlements.tier
-    else:
+    has_final_checkpoints = any(_stream_has_checkpoint(st) for st in final_streams.values())
+    if not truncated:
+        source_entry.pop("initial_start_epoch", None)
+        source_entry.pop("initial_start_tier", None)
+        source_entry.pop("initial_since_days", None)
+        if has_final_checkpoints:
+            source_entry["checkpoint_tier"] = effective_state_tier
+        else:
+            source_entry.pop("checkpoint_tier", None)
+    elif not has_final_checkpoints:
+        source_entry.pop("initial_start_epoch", None)
+        source_entry.pop("initial_start_tier", None)
+        source_entry.pop("initial_since_days", None)
         source_entry.pop("checkpoint_tier", None)
 
     # Persist final state (including field_column_map & licensed_subdomains).

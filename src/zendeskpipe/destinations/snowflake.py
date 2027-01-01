@@ -23,7 +23,7 @@ from zendeskpipe.destinations.base import (
 from zendeskpipe.state import SyncState
 from zendeskpipe.transform import TABLE_PRIMARY_KEYS
 
-IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,62}$")
+IDENT_RE = re.compile(r"\A[a-zA-Z_][a-zA-Z0-9_]{0,62}\Z")
 STATE_TABLE = "_ZENDESKPIPE_STATE"
 
 
@@ -215,23 +215,31 @@ class SnowflakeDestination:
                 )
             self.conn = snowflake.connector.connect(**kwargs)
 
-        with self.conn.cursor() as cur:
-            cur.execute("ALTER SESSION SET TIMEZONE = 'UTC'")
-            if self.database:
+        try:
+            with self.conn.cursor() as cur:
+                cur.execute("ALTER SESSION SET TIMEZONE = 'UTC'")
+                if self.database:
+                    try:
+                        cur.execute(
+                            f"CREATE SCHEMA IF NOT EXISTS {self.database.upper()}.{self.schema.upper()}"
+                        )
+                    except Exception:
+                        pass
+                cur.execute(
+                    f"CREATE TABLE IF NOT EXISTS {self._fq(STATE_TABLE)} ("
+                    '"SOURCE_KEY" VARCHAR PRIMARY KEY, '
+                    '"STATE_JSON" VARCHAR NOT NULL, '
+                    '"UPDATED_AT" TIMESTAMP_TZ)'
+                )
+            if callable(getattr(self.conn, "commit", None)):
+                self.conn.commit()
+        except BaseException:
+            if self._owns_conn:
                 try:
-                    cur.execute(
-                        f"CREATE SCHEMA IF NOT EXISTS {self.database.upper()}.{self.schema.upper()}"
-                    )
+                    self.conn.close()
                 except Exception:
                     pass
-            cur.execute(
-                f"CREATE TABLE IF NOT EXISTS {self._fq(STATE_TABLE)} ("
-                '"SOURCE_KEY" VARCHAR PRIMARY KEY, '
-                '"STATE_JSON" VARCHAR NOT NULL, '
-                '"UPDATED_AT" TIMESTAMP_TZ)'
-            )
-        if callable(getattr(self.conn, "commit", None)):
-            self.conn.commit()
+            raise
 
         self._staging_tables: dict[str, str] = {}
         self._schemas: dict[str, pa.Schema] = {}

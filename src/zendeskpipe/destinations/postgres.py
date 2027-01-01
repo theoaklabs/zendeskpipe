@@ -14,7 +14,7 @@ from zendeskpipe.destinations.base import SCRUBBED_OVERWRITE_COLS, dedupe_rows
 from zendeskpipe.state import SyncState
 from zendeskpipe.transform import TABLE_PRIMARY_KEYS, strip_nul
 
-IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,62}$")
+IDENT_RE = re.compile(r"\A[a-zA-Z_][a-zA-Z0-9_]{0,62}\Z")
 STATE_TABLE = "_zendeskpipe_state"
 
 

@@ -122,14 +122,18 @@ class ParquetDestination:
         base_schema = self._schemas.get(table_name)
         is_partitioned = self.partition_by_month and table_name in PARTITIONED_TABLES
 
-        # Guard legacy unpartitioned root file: delete only if 0-row stub, refuse to wipe data.
+        # Guard legacy unpartitioned root file: fail closed on read error, delete only if 0-row stub.
         if is_partitioned and any(pkey for pkey in table_dirty):
             root_stub = self._target_file(table_name, "")
             if root_stub.exists():
                 try:
                     root_rows = pq.read_metadata(root_stub).num_rows
-                except Exception:
-                    root_rows = 0
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Cannot inspect existing unpartitioned file '{root_stub}' before switching "
+                        f"to --partition-by-month ({exc}). Refusing to delete it automatically; "
+                        "inspect or remove it manually, or use a separate --output-dir."
+                    ) from exc
                 if root_rows > 0:
                     raise ValueError(
                         f"Refusing to delete populated unpartitioned file '{root_stub}' "
@@ -140,6 +144,31 @@ class ParquetDestination:
                     root_stub.unlink()
                 except OSError:
                     pass
+
+        # Guard reverse switch (--partition-by-month -> --no-partition-by-month) against duplicates.
+        if not is_partitioned and table_name in PARTITIONED_TABLES:
+            tbl_dir = self.output_dir / table_name
+            if tbl_dir.exists():
+                for ep in sorted(tbl_dir.glob("year=*/month=*/part-*.parquet")):
+                    if not ep.is_file():
+                        continue
+                    try:
+                        p_rows = pq.read_metadata(ep).num_rows
+                    except Exception as exc:
+                        raise RuntimeError(
+                            f"Cannot inspect existing partitioned file '{ep}' before switching "
+                            f"to --no-partition-by-month ({exc}). Use a separate --output-dir."
+                        ) from exc
+                    if p_rows > 0:
+                        raise ValueError(
+                            f"Cannot switch '{table_name}' from --partition-by-month to --no-partition-by-month "
+                            f"in-place because partitioned file '{ep}' contains {p_rows:,} existing row(s). "
+                            "Use a separate --output-dir or clear the table directory and run --full-refresh."
+                        )
+                    try:
+                        ep.unlink()
+                    except OSError:
+                        pass
 
         # Load staged rows in global arrival order (chunk_seq encoded in stage filename suffix)
         # so multi-partition fallback relocation never reverses chunk arrival order.

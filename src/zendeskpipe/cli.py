@@ -27,9 +27,9 @@ def _redact_secrets(message: str, extra_secrets: list[str | None] | None = None)
     text = str(message)
     # Redact URI userinfo passwords including unencoded '@' inside password (match up to last '@' before host).
     text = re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:@/\s]+:)([^/\s]+)(@)", r"\1***\3", text)
-    # Redact key=value password patterns including single- or double-quoted libpq values (with escapes).
+    # Redact key=value password patterns including single- or double-quoted libpq values (with escapes/unterminated tail).
     text = re.sub(
-        r"""(?i)(password\s*=\s*)(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|[^\s&;"']+)""",
+        r"""(?i)(password\s*=\s*)(?:'(?:\\.|[^'\\])*(?:'|\Z)|"(?:\\.|[^"\\])*(?:"|\Z)|[^\s&;"']+)""",
         r"\1***",
         text,
     )
@@ -226,8 +226,8 @@ def cmd_sync(
                 from zendeskpipe.destinations.bigquery import BigQueryDestination
 
                 destination = BigQueryDestination(bq_project, bq_dataset, location=bq_location)
-            except ModuleNotFoundError as exc:
-                if exc.name and exc.name.split(".")[0] == "google":
+            except ImportError as exc:
+                if (exc.name and exc.name.split(".")[0] == "google") or "google.cloud" in str(exc):
                     raise click.UsageError(
                         'BigQuery support requires the optional extra: pip install "zendeskpipe[bigquery]"'
                     ) from exc
@@ -452,7 +452,7 @@ def _run_doctor(
     safe_probes = []
     for p in probes:
         if "detail" in p and p["detail"] is not None:
-            p = {**p, "detail": _redact_secrets(str(p["detail"]), [client_secret, api_token])}
+            p = {**p, "detail": _redact_secrets(str(p["detail"]), [client_secret, api_token])[:200]}
         safe_probes.append(p)
     has_error = any(p["status"] == "ERROR" for p in safe_probes)
     payload = {

@@ -761,8 +761,7 @@ class ZendeskClient:
         # start_time filters created_at only; apply 7-day lookback after completed runs
         # to catch late offered->good edits without livelocking incomplete/budget-stopped runs.
         if next_link:
-            self._enforce_same_host(next_link)
-            url: str | None = next_link
+            url: str | None = self._enforce_same_host(next_link)
         else:
             if start_time > 0 and apply_lookback:
                 effective_start = max(0, int(start_time) - lookback_seconds)
@@ -846,7 +845,7 @@ class ZendeskClient:
                         "endpoint": name,
                         "status": "SKIPPED_403_PLAN" if optional_plan else "ERROR",
                         "http_status": 403,
-                        "detail": str(exc)[:200],
+                        "detail": str(exc),
                     }
                 )
             except ZendeskAPIError as exc:
@@ -856,7 +855,7 @@ class ZendeskClient:
                         "endpoint": name,
                         "status": status_label,
                         "http_status": exc.status_code,
-                        "detail": str(exc)[:200],
+                        "detail": str(exc),
                     }
                 )
         return results

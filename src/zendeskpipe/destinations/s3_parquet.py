@@ -154,21 +154,31 @@ class S3ParquetDestination:
         base_schema = self._schemas.get(table_name)
         is_partitioned = self.partition_by_month and table_name in PARTITIONED_TABLES
 
-        # Guard legacy unpartitioned root file: delete only if 0-row stub, refuse to wipe data.
+        # Guard legacy unpartitioned root file: fail closed on read error, delete only if 0-row stub.
         if is_partitioned and any(pkey for pkey in table_dirty):
             root_stub = self._object_path(f"{table_name}/part-00000.parquet")
             root_exists = False
             try:
                 info = self.fs.get_file_info(root_stub)
                 root_exists = info.type == pafs.FileType.File
-            except OSError:
+            except FileNotFoundError:
                 root_exists = False
+            except OSError as exc:
+                raise RuntimeError(
+                    f"Cannot inspect existing unpartitioned object '{root_stub}' before switching "
+                    f"to --partition-by-month ({exc}). Refusing to proceed automatically; "
+                    "retry or use a separate --s3-uri prefix."
+                ) from exc
             if root_exists:
                 try:
                     with self.fs.open_input_file(root_stub) as fh:
                         root_rows = pq.read_metadata(fh).num_rows
-                except Exception:
-                    root_rows = 0
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Cannot inspect existing unpartitioned object '{root_stub}' before switching "
+                        f"to --partition-by-month ({exc}). Refusing to delete it automatically; "
+                        "inspect or remove it manually, or use a separate --s3-uri prefix."
+                    ) from exc
                 if root_rows > 0:
                     raise ValueError(
                         f"Refusing to delete populated unpartitioned file '{root_stub}' "
@@ -177,6 +187,42 @@ class S3ParquetDestination:
                     )
                 try:
                     self.fs.delete_file(root_stub)
+                except OSError:
+                    pass
+
+        # Guard reverse switch (--partition-by-month -> --no-partition-by-month) against duplicates.
+        if not is_partitioned and table_name in PARTITIONED_TABLES:
+            tbl_prefix = self._object_path(table_name)
+            try:
+                infos = self.fs.get_file_info(
+                    pafs.FileSelector(tbl_prefix, recursive=True, allow_not_found=True)
+                )
+            except OSError as exc:
+                raise RuntimeError(
+                    f"Cannot list existing objects under '{tbl_prefix}' before switching "
+                    f"to --no-partition-by-month ({exc}). Use a separate --s3-uri prefix."
+                ) from exc
+            for info in infos:
+                if info.type != pafs.FileType.File:
+                    continue
+                if "/year=" not in info.path or "/month=" not in info.path or not info.path.endswith(".parquet"):
+                    continue
+                try:
+                    with self.fs.open_input_file(info.path) as fh:
+                        p_rows = pq.read_metadata(fh).num_rows
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Cannot inspect existing partitioned object '{info.path}' before switching "
+                        f"to --no-partition-by-month ({exc}). Use a separate --s3-uri prefix."
+                    ) from exc
+                if p_rows > 0:
+                    raise ValueError(
+                        f"Cannot switch '{table_name}' from --partition-by-month to --no-partition-by-month "
+                        f"in-place because partitioned object '{info.path}' contains {p_rows:,} existing row(s). "
+                        "Use a separate --s3-uri prefix or clear the table prefix and run --full-refresh."
+                    )
+                try:
+                    self.fs.delete_file(info.path)
                 except OSError:
                     pass
 
