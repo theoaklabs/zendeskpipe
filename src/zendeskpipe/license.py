@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -57,6 +58,9 @@ TIER_MATRIX: dict[str, dict[str, object]] = {
 }
 
 
+SUBDOMAIN_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
 def normalize_subdomain(raw: str | None) -> str:
     """Normalize a Zendesk subdomain or URL to bare lowercase subdomain label."""
     if not raw:
@@ -67,9 +71,23 @@ def normalize_subdomain(raw: str | None) -> str:
     elif val.startswith("http://"):
         val = val[len("http://") :]
     val = val.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    if val.endswith(":443"):
+        val = val[: -len(":443")]
     if val.endswith(".zendesk.com"):
         val = val[: -len(".zendesk.com")]
     return val.strip(".")
+
+
+def validate_subdomain(raw: str | None) -> str:
+    """Normalize and validate that subdomain is a single safe DNS label."""
+    norm = normalize_subdomain(raw)
+    if not norm:
+        raise ValueError("Zendesk subdomain is required.")
+    if not SUBDOMAIN_LABEL_RE.match(norm):
+        raise ValueError(
+            f"Invalid Zendesk subdomain '{norm}'. Expected a single DNS label (a-z, 0-9, hyphens)."
+        )
+    return norm
 
 
 def _b64url_decode(segment: str) -> bytes:

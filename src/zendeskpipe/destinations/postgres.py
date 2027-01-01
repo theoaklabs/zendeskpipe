@@ -142,7 +142,8 @@ class PostgresDestination:
             )
         self.conn.commit()
 
-    def _ensure_table_and_columns(self, table_name: str, schema: pa.Schema) -> None:
+    def _ensure_table_and_columns(self, table_name: str, schema: pa.Schema) -> dict[str, str]:
+        """Ensure target table and columns exist, returning effective target PG column types."""
         safe_table = _check_ident(table_name)
         pk = _check_ident(TABLE_PRIMARY_KEYS[table_name])
         desired = {_check_ident(f.name): _arrow_to_pg_type(f.type) for f in schema}
@@ -169,9 +170,9 @@ class PostgresDestination:
                     (self.schema, safe_table),
                 )
                 existing_cols = {str(r[0]): str(r[1]).upper() for r in cur.fetchall()}
-            self._ensured_cols[table_name] = existing_cols
+        else:
+            existing_cols = dict(self._ensured_cols[table_name])
 
-        existing_cols = self._ensured_cols[table_name]
         with self.conn.cursor() as cur:
             for c, pg_type in desired.items():
                 if c not in existing_cols:
@@ -183,41 +184,56 @@ class PostgresDestination:
                         )
                     )
                     existing_cols[c] = pg_type
-                elif (
-                    c.startswith("cf_")
-                    and pg_type == "DOUBLE PRECISION"
-                    and existing_cols[c] in {"BIGINT", "INTEGER", "SMALLINT"}
-                ):
-                    cur.execute(
-                        sql.SQL(
-                            "ALTER TABLE {} ALTER COLUMN {} TYPE DOUBLE PRECISION USING {}::DOUBLE PRECISION"
-                        ).format(
-                            sql.Identifier(self.schema, safe_table),
-                            sql.Identifier(c),
-                            sql.Identifier(c),
+                elif c.startswith("cf_"):
+                    cur_t = existing_cols[c]
+                    if cur_t == pg_type:
+                        continue
+                    if cur_t in {"TEXT", "CHARACTER VARYING"}:
+                        continue
+                    if pg_type == "DOUBLE PRECISION" and cur_t in {"BIGINT", "INTEGER", "SMALLINT"}:
+                        cur.execute(
+                            sql.SQL(
+                                "ALTER TABLE {} ALTER COLUMN {} TYPE DOUBLE PRECISION USING {}::DOUBLE PRECISION"
+                            ).format(
+                                sql.Identifier(self.schema, safe_table),
+                                sql.Identifier(c),
+                                sql.Identifier(c),
+                            )
                         )
-                    )
-                    existing_cols[c] = "DOUBLE PRECISION"
-                elif (
-                    c.startswith("cf_")
-                    and pg_type == "TEXT"
-                    and existing_cols[c] not in {"TEXT", "CHARACTER VARYING"}
-                ):
-                    cur.execute(
-                        sql.SQL(
-                            "ALTER TABLE {} ALTER COLUMN {} TYPE TEXT USING {}::TEXT"
-                        ).format(
-                            sql.Identifier(self.schema, safe_table),
-                            sql.Identifier(c),
-                            sql.Identifier(c),
+                        existing_cols[c] = "DOUBLE PRECISION"
+                    elif pg_type in {"BIGINT", "INTEGER", "SMALLINT"} and cur_t == "DOUBLE PRECISION":
+                        # Keep target DOUBLE PRECISION; temp table uses DOUBLE PRECISION.
+                        continue
+                    else:
+                        # Widen any other incompatible cf_* conflict to TEXT on target + temp.
+                        cur.execute(
+                            sql.SQL(
+                                "ALTER TABLE {} ALTER COLUMN {} TYPE TEXT USING {}::TEXT"
+                            ).format(
+                                sql.Identifier(self.schema, safe_table),
+                                sql.Identifier(c),
+                                sql.Identifier(c),
+                            )
                         )
-                    )
-                    existing_cols[c] = "TEXT"
+                        existing_cols[c] = "TEXT"
+        return existing_cols
+
+    def ensure_empty_table(self, table_name: str, schema: pa.Schema) -> None:
+        """Ensure a 0-row typed Postgres table exists when a stream completes with no rows."""
+        try:
+            cols = self._ensure_table_and_columns(table_name, schema)
+            self.conn.commit()
+            self._ensured_cols[table_name] = cols
+        except BaseException:
+            try:
+                self.conn.rollback()
+            except Exception:
+                pass
+            raise
 
     def write_chunk(self, table_name: str, rows: list[dict[str, Any]], schema: pa.Schema) -> None:
         if not rows:
             return
-        self._ensure_table_and_columns(table_name, schema)
         deduped = dedupe_rows(table_name, rows)
         if not deduped:
             return
@@ -225,30 +241,66 @@ class PostgresDestination:
         pk = TABLE_PRIMARY_KEYS[table_name]
         col_names = [f.name for f in schema]
         temp_name = f"tmp_zp_{table_name}"
+
+        try:
+            target_types = self._ensure_table_and_columns(table_name, schema)
+            self.conn.commit()
+            self._ensured_cols[table_name] = target_types
+        except BaseException:
+            try:
+                self.conn.rollback()
+            except Exception:
+                pass
+            raise
+
+        effective_types: dict[str, str] = {}
+        for f in schema:
+            desired_t = _arrow_to_pg_type(f.type)
+            tgt_t = target_types.get(f.name, desired_t)
+            if f.name.startswith("cf_") and tgt_t in {"TEXT", "CHARACTER VARYING"}:
+                effective_types[f.name] = "TEXT"
+            elif f.name.startswith("cf_") and tgt_t == "DOUBLE PRECISION":
+                effective_types[f.name] = "DOUBLE PRECISION"
+            else:
+                effective_types[f.name] = desired_t
+
         temp_col_defs = sql.SQL(", ").join(
-            sql.SQL("{} {}").format(sql.Identifier(f.name), sql.SQL(_arrow_to_pg_type(f.type)))
-            for f in schema
+            sql.SQL("{} {}").format(sql.Identifier(c), sql.SQL(effective_types[c]))
+            for c in col_names
         )
 
         for start in range(0, len(deduped), self.BATCH_SIZE):
             batch = deduped[start : start + self.BATCH_SIZE]
-            with self.conn.cursor() as cur:
-                cur.execute(
-                    sql.SQL("CREATE TEMP TABLE {} ({}) ON COMMIT DROP").format(
-                        sql.Identifier(temp_name), temp_col_defs
+            try:
+                with self.conn.cursor() as cur:
+                    cur.execute(
+                        sql.SQL("CREATE TEMP TABLE {} ({}) ON COMMIT DROP").format(
+                            sql.Identifier(temp_name), temp_col_defs
+                        )
                     )
-                )
-                copy_sql = sql.SQL("COPY {} ({}) FROM STDIN").format(
-                    sql.Identifier(temp_name),
-                    sql.SQL(", ").join(sql.Identifier(c) for c in col_names),
-                )
-                with cur.copy(copy_sql) as copy:
-                    for row in batch:
-                        copy.write_row(tuple(strip_nul(row.get(c)) for c in col_names))
-                cur.execute(
-                    build_pg_upsert_sql(self.schema, table_name, temp_name, col_names, pk)
-                )
-            self.conn.commit()
+                    copy_sql = sql.SQL("COPY {} ({}) FROM STDIN").format(
+                        sql.Identifier(temp_name),
+                        sql.SQL(", ").join(sql.Identifier(c) for c in col_names),
+                    )
+                    with cur.copy(copy_sql) as copy:
+                        for row in batch:
+                            vals = []
+                            for c in col_names:
+                                v = strip_nul(row.get(c))
+                                if v is not None and effective_types[c] == "TEXT" and not isinstance(v, str):
+                                    v = str(v)
+                                vals.append(v)
+                            copy.write_row(tuple(vals))
+                    cur.execute(
+                        build_pg_upsert_sql(self.schema, table_name, temp_name, col_names, pk)
+                    )
+                self.conn.commit()
+            except BaseException:
+                try:
+                    self.conn.rollback()
+                except Exception:
+                    pass
+                raise
 
     def flush_stream(self, table_name: str) -> None:
         # Postgres commits per 5K-row COPY batch.

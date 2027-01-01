@@ -162,7 +162,7 @@ def test_time_based_termination_without_end_of_stream_and_stuck_escape(
         pages = list(client.iter_ticket_metric_events(start_time=1_797_620_000))
     assert len(pages) == 2
     assert pages[1].is_final is True
-    assert "identical epoch" in capsys.readouterr().err
+    assert "at/before epoch" in capsys.readouterr().err
 
 
 @respx.mock

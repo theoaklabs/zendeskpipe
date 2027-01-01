@@ -386,7 +386,7 @@ def test_s3_parquet_raises_on_transient_oserror_and_ensures_empty_table(tmp_path
     boom_dest = S3ParquetDestination("s3://bkt/zp", filesystem=boom_fs)
     with pytest.raises(OSError, match="Simulated S3 503"):
         boom_dest._read_existing_parquet("bkt/zp/tickets/year=2027/month=01/part-00000.parquet")
-    with pytest.raises(OSError, match="Simulated S3 503"):
+    with pytest.raises((OSError, RuntimeError), match="Simulated S3 503"):
         boom_dest.load_state()
     dest.close()
     boom_dest.close()

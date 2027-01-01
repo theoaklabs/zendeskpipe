@@ -18,6 +18,7 @@ from zendeskpipe.destinations.base import (
     SCRUBBED_OVERWRITE_COLS,
     dedupe_rows,
     rows_to_typed_table,
+    unify_arrow_schemas,
 )
 from zendeskpipe.state import SyncState
 from zendeskpipe.transform import TABLE_PRIMARY_KEYS
@@ -60,7 +61,7 @@ def build_sf_merge_sql(
     col_names: list[str],
     pk: str,
 ) -> str:
-    """Build deterministic Snowflake MERGE using _zp_seq QUALIFY dedupe & idempotent scrub guard."""
+    """Build deterministic Snowflake MERGE preserving non-scrubbed ticket data across chunks."""
     _check_sf_ref(target_table)
     _check_sf_ref(staging_table)
     _check_ident(pk)
@@ -80,14 +81,32 @@ def build_sf_merge_sql(
             update_clauses.append(f'T."{uc}" = S."{uc}"')
 
     up_pk = pk.upper()
-    cols_sql = ", ".join(f'"{c.upper()}"' for c in col_names)
-    vals_sql = ", ".join(f'S."{c.upper()}"' for c in col_names)
+    if table_name == "tickets":
+        agg_exprs: list[str] = [f'"{up_pk}"']
+        for c in safe_cols:
+            if c == pk:
+                continue
+            uc = c.upper()
+            if c == "deleted_detected_at":
+                agg_exprs.append(f'MIN("{uc}") AS "{uc}"')
+            elif c in SCRUBBED_OVERWRITE_COLS:
+                agg_exprs.append(f'MAX_BY("{uc}", "_ZP_SEQ") AS "{uc}"')
+            else:
+                agg_exprs.append(
+                    f'MAX_BY("{uc}", IFF("{uc}" IS NULL, -1, IFF("IS_SCRUBBED", 0, 1)) * 1000000000000 + "_ZP_SEQ") AS "{uc}"'
+                )
+        using_sql = f'SELECT {", ".join(agg_exprs)} FROM {staging_table} GROUP BY "{up_pk}"'
+    else:
+        using_sql = (
+            f'SELECT * EXCLUDE ("_ZP_SEQ") FROM {staging_table} '
+            f'QUALIFY ROW_NUMBER() OVER (PARTITION BY "{up_pk}" ORDER BY "_ZP_SEQ" DESC) = 1'
+        )
+
+    cols_sql = ", ".join(f'"{c.upper()}"' for c in safe_cols)
+    vals_sql = ", ".join(f'S."{c.upper()}"' for c in safe_cols)
     return (
         f"MERGE INTO {target_table} T "
-        f"USING ("
-        f'SELECT * EXCLUDE ("_ZP_SEQ") FROM {staging_table} '
-        f'QUALIFY ROW_NUMBER() OVER (PARTITION BY "{up_pk}" ORDER BY "_ZP_SEQ" DESC) = 1'
-        f") S "
+        f"USING ({using_sql}) S "
         f'ON T."{up_pk}" = S."{up_pk}" '
         f"WHEN MATCHED THEN UPDATE SET {', '.join(update_clauses)} "
         f"WHEN NOT MATCHED THEN INSERT ({cols_sql}) VALUES ({vals_sql})"
@@ -136,6 +155,7 @@ class SnowflakeDestination:
                 "database": database,
                 "schema": schema,
                 "warehouse": warehouse,
+                "enable_server_session_keep_alive_auto_detection": False,
             }
             if role:
                 kwargs["role"] = role
@@ -153,12 +173,23 @@ class SnowflakeDestination:
 
         with self.conn.cursor() as cur:
             cur.execute("ALTER SESSION SET TIMEZONE = 'UTC'")
+            if self.database:
+                try:
+                    cur.execute(
+                        f"CREATE SCHEMA IF NOT EXISTS {self.database.upper()}.{self.schema.upper()}"
+                    )
+                except Exception:
+                    pass
             cur.execute(
                 f"CREATE TABLE IF NOT EXISTS {self._fq(STATE_TABLE)} ("
                 '"SOURCE_KEY" VARCHAR PRIMARY KEY, '
                 '"STATE_JSON" VARCHAR NOT NULL, '
                 '"UPDATED_AT" TIMESTAMP_TZ)'
             )
+        try:
+            self.conn.commit()
+        except Exception:
+            pass
 
         self._staging_tables: dict[str, str] = {}
         self._schemas: dict[str, pa.Schema] = {}
@@ -193,6 +224,10 @@ class SnowflakeDestination:
                 'VALUES (S."SOURCE_KEY", S."STATE_JSON", S."UPDATED_AT")',
                 (payload,),
             )
+        try:
+            self.conn.commit()
+        except Exception:
+            pass
 
     def _ensure_table(self, table_fq: str, schema: pa.Schema, *, is_temp: bool = False) -> None:
         pk = TABLE_PRIMARY_KEYS.get(table_fq.split(".")[-1].lower())
@@ -209,16 +244,37 @@ class SnowflakeDestination:
         with self.conn.cursor() as cur:
             if key not in self._ensured_cols:
                 cur.execute(f"CREATE {kind} IF NOT EXISTS {table_fq} ({', '.join(col_defs)})")
-                self._ensured_cols[key] = {_check_ident(f.name).upper() for f in schema}
-            else:
-                known = self._ensured_cols[key]
-                for f in schema:
-                    col_upper = _check_ident(f.name).upper()
-                    if col_upper not in known:
-                        cur.execute(
-                            f'ALTER TABLE {table_fq} ADD COLUMN IF NOT EXISTS "{col_upper}" {_arrow_to_sf_type(f.type)}'
-                        )
-                        known.add(col_upper)
+                known: set[str] = set()
+                if not is_temp:
+                    try:
+                        cur.execute(f"DESCRIBE TABLE {table_fq}")
+                        desc_rows = cur.fetchall() or []
+                        known = {
+                            str(r[0]).upper()
+                            for r in desc_rows
+                            if r and r[0]
+                        }
+                    except Exception:
+                        known = set()
+                if not known:
+                    known = {_check_ident(f.name).upper() for f in schema}
+                self._ensured_cols[key] = known
+            known = self._ensured_cols[key]
+            for f in schema:
+                col_upper = _check_ident(f.name).upper()
+                if col_upper not in known:
+                    cur.execute(
+                        f'ALTER TABLE {table_fq} ADD COLUMN IF NOT EXISTS "{col_upper}" {_arrow_to_sf_type(f.type)}'
+                    )
+                    known.add(col_upper)
+
+    def ensure_empty_table(self, table_name: str, schema: pa.Schema) -> None:
+        """Ensure an empty typed Snowflake table exists when a stream completes with no rows."""
+        self._ensure_table(self._fq(table_name), schema, is_temp=False)
+        try:
+            self.conn.commit()
+        except Exception:
+            pass
 
     def write_chunk(self, table_name: str, rows: list[dict[str, Any]], schema: pa.Schema) -> None:
         if not rows:
@@ -229,7 +285,10 @@ class SnowflakeDestination:
 
         target_fq = self._fq(table_name)
         self._ensure_table(target_fq, schema, is_temp=False)
-        self._schemas[table_name] = schema
+        if table_name in self._schemas:
+            self._schemas[table_name] = unify_arrow_schemas(self._schemas[table_name], schema)
+        else:
+            self._schemas[table_name] = schema
 
         stg_name = self._staging_tables.get(table_name)
         if stg_name is None:
@@ -247,9 +306,9 @@ class SnowflakeDestination:
         os.close(fd)
         try:
             pq.write_table(arrow_tbl, tmp_path, compression="snappy")
-            uri = Path(tmp_path).resolve().as_uri()
+            raw_posix = str(Path(tmp_path).resolve().as_posix()).replace("'", "\\'")
             with self.conn.cursor() as cur:
-                cur.execute(f"PUT {uri} @%{stg_name} AUTO_COMPRESS=FALSE")
+                cur.execute(f"PUT 'file://{raw_posix}' @%{stg_name} AUTO_COMPRESS=FALSE")
                 cur.execute(
                     f"COPY INTO {stg_name} FROM @%{stg_name} "
                     "FILE_FORMAT=(TYPE=PARQUET USE_LOGICAL_TYPE=TRUE) "
@@ -273,6 +332,10 @@ class SnowflakeDestination:
         try:
             with self.conn.cursor() as cur:
                 cur.execute(merge_sql)
+            try:
+                self.conn.commit()
+            except Exception:
+                pass
         finally:
             with self.conn.cursor() as cur:
                 cur.execute(f"DROP TABLE IF EXISTS {stg_name}")

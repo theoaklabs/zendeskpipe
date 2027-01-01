@@ -12,8 +12,9 @@ inputs:
     required: false
     default: "sync"
   subdomain:
-    description: "Zendesk subdomain or URL (e.g. yourcompany or https://yourcompany.zendesk.com)"
-    required: true
+    description: "Zendesk subdomain or URL (e.g. yourcompany or https://yourcompany.zendesk.com). Required except for check-license."
+    required: false
+    default: ""
   auth_mode:
     description: "Zendesk auth mode: oauth (Confidential client_credentials) or api-token (legacy)"
     required: false
@@ -165,27 +166,27 @@ runs:
     - name: Run ZendeskPipe container
       shell: bash
       env:
-        ZENDESK_SUBDOMAIN: ${{ inputs.subdomain }}
-        ZENDESK_CLIENT_ID: ${{ inputs.client_id }}
-        ZENDESK_CLIENT_SECRET: ${{ inputs.client_secret }}
-        ZENDESK_OAUTH_SCOPE: ${{ inputs.oauth_scope }}
-        ZENDESK_EMAIL: ${{ inputs.email }}
-        ZENDESK_API_TOKEN: ${{ inputs.api_token }}
-        ZENDESKPIPE_LICENSE_KEY: ${{ inputs.license_key }}
-        ZENDESKPIPE_S3_URI: ${{ inputs.s3_uri }}
-        S3_ENDPOINT_URL: ${{ inputs.s3_endpoint_url }}
-        AWS_REGION: ${{ inputs.aws_region }}
-        POSTGRES_DSN: ${{ inputs.postgres_dsn }}
-        PG_SCHEMA: ${{ inputs.pg_schema }}
-        BQ_PROJECT: ${{ inputs.bq_project }}
-        BQ_DATASET: ${{ inputs.bq_dataset }}
-        BQ_LOCATION: ${{ inputs.bq_location }}
-        SNOWFLAKE_ACCOUNT: ${{ inputs.sf_account }}
-        SNOWFLAKE_USER: ${{ inputs.sf_user }}
-        SNOWFLAKE_DATABASE: ${{ inputs.sf_database }}
-        SNOWFLAKE_SCHEMA: ${{ inputs.sf_schema }}
-        SNOWFLAKE_WAREHOUSE: ${{ inputs.sf_warehouse }}
-        SNOWFLAKE_ROLE: ${{ inputs.sf_role }}
+        IN_ZENDESK_SUBDOMAIN: ${{ inputs.subdomain }}
+        IN_ZENDESK_CLIENT_ID: ${{ inputs.client_id }}
+        IN_ZENDESK_CLIENT_SECRET: ${{ inputs.client_secret }}
+        IN_ZENDESK_OAUTH_SCOPE: ${{ inputs.oauth_scope }}
+        IN_ZENDESK_EMAIL: ${{ inputs.email }}
+        IN_ZENDESK_API_TOKEN: ${{ inputs.api_token }}
+        IN_ZENDESKPIPE_LICENSE_KEY: ${{ inputs.license_key }}
+        IN_ZENDESKPIPE_S3_URI: ${{ inputs.s3_uri }}
+        IN_S3_ENDPOINT_URL: ${{ inputs.s3_endpoint_url }}
+        IN_AWS_REGION: ${{ inputs.aws_region }}
+        IN_POSTGRES_DSN: ${{ inputs.postgres_dsn }}
+        IN_PG_SCHEMA: ${{ inputs.pg_schema }}
+        IN_BQ_PROJECT: ${{ inputs.bq_project }}
+        IN_BQ_DATASET: ${{ inputs.bq_dataset }}
+        IN_BQ_LOCATION: ${{ inputs.bq_location }}
+        IN_SNOWFLAKE_ACCOUNT: ${{ inputs.sf_account }}
+        IN_SNOWFLAKE_USER: ${{ inputs.sf_user }}
+        IN_SNOWFLAKE_DATABASE: ${{ inputs.sf_database }}
+        IN_SNOWFLAKE_SCHEMA: ${{ inputs.sf_schema }}
+        IN_SNOWFLAKE_WAREHOUSE: ${{ inputs.sf_warehouse }}
+        IN_SNOWFLAKE_ROLE: ${{ inputs.sf_role }}
         ZP_CMD: ${{ inputs.command }}
         ZP_AUTH_MODE: ${{ inputs.auth_mode }}
         ZP_SCOPE: ${{ inputs.support_type_scope }}
@@ -205,20 +206,82 @@ runs:
         ZP_IMAGE: ${{ inputs.image }}
       run: |
         set -euo pipefail
-        if [ -n "${ZP_PII_SALT}" ]; then
-          export ZENDESKPIPE_PII_SALT="${ZP_PII_SALT}"
+        case "${ZP_CMD}" in
+          sync|audit|doctor|verify-auth|check-license|license-info) ;;
+          *) echo "::error::Unsupported command '${ZP_CMD}'" >&2; exit 1 ;;
+        esac
+        case "${ZP_IMAGE}" in
+          -*|"") echo "::error::Invalid container image reference '${ZP_IMAGE}'" >&2; exit 1 ;;
+        esac
+
+        # Preserve inherited $GITHUB_ENV / job env vars unless action input is explicitly non-empty.
+        [ -n "${IN_ZENDESK_SUBDOMAIN}" ] && export ZENDESK_SUBDOMAIN="${IN_ZENDESK_SUBDOMAIN}"
+        [ -n "${IN_ZENDESK_CLIENT_ID}" ] && export ZENDESK_CLIENT_ID="${IN_ZENDESK_CLIENT_ID}"
+        [ -n "${IN_ZENDESK_CLIENT_SECRET}" ] && export ZENDESK_CLIENT_SECRET="${IN_ZENDESK_CLIENT_SECRET}"
+        [ -n "${IN_ZENDESK_OAUTH_SCOPE}" ] && export ZENDESK_OAUTH_SCOPE="${IN_ZENDESK_OAUTH_SCOPE}"
+        [ -n "${IN_ZENDESK_EMAIL}" ] && export ZENDESK_EMAIL="${IN_ZENDESK_EMAIL}"
+        [ -n "${IN_ZENDESK_API_TOKEN}" ] && export ZENDESK_API_TOKEN="${IN_ZENDESK_API_TOKEN}"
+        [ -n "${IN_ZENDESKPIPE_LICENSE_KEY}" ] && export ZENDESKPIPE_LICENSE_KEY="${IN_ZENDESKPIPE_LICENSE_KEY}"
+        [ -n "${IN_ZENDESKPIPE_S3_URI}" ] && export ZENDESKPIPE_S3_URI="${IN_ZENDESKPIPE_S3_URI}"
+        [ -n "${IN_S3_ENDPOINT_URL}" ] && export S3_ENDPOINT_URL="${IN_S3_ENDPOINT_URL}"
+        [ -n "${IN_AWS_REGION}" ] && export AWS_REGION="${IN_AWS_REGION}"
+        [ -n "${IN_POSTGRES_DSN}" ] && export POSTGRES_DSN="${IN_POSTGRES_DSN}"
+        [ -n "${IN_PG_SCHEMA}" ] && export PG_SCHEMA="${IN_PG_SCHEMA}"
+        [ -n "${IN_BQ_PROJECT}" ] && export BQ_PROJECT="${IN_BQ_PROJECT}"
+        [ -n "${IN_BQ_DATASET}" ] && export BQ_DATASET="${IN_BQ_DATASET}"
+        [ -n "${IN_BQ_LOCATION}" ] && export BQ_LOCATION="${IN_BQ_LOCATION}"
+        [ -n "${IN_SNOWFLAKE_ACCOUNT}" ] && export SNOWFLAKE_ACCOUNT="${IN_SNOWFLAKE_ACCOUNT}"
+        [ -n "${IN_SNOWFLAKE_USER}" ] && export SNOWFLAKE_USER="${IN_SNOWFLAKE_USER}"
+        [ -n "${IN_SNOWFLAKE_DATABASE}" ] && export SNOWFLAKE_DATABASE="${IN_SNOWFLAKE_DATABASE}"
+        [ -n "${IN_SNOWFLAKE_SCHEMA}" ] && export SNOWFLAKE_SCHEMA="${IN_SNOWFLAKE_SCHEMA}"
+        [ -n "${IN_SNOWFLAKE_WAREHOUSE}" ] && export SNOWFLAKE_WAREHOUSE="${IN_SNOWFLAKE_WAREHOUSE}"
+        [ -n "${IN_SNOWFLAKE_ROLE}" ] && export SNOWFLAKE_ROLE="${IN_SNOWFLAKE_ROLE}"
+        [ -n "${ZP_PII_SALT}" ] && export ZENDESKPIPE_PII_SALT="${ZP_PII_SALT}"
+
+        WORKSPACE="${GITHUB_WORKSPACE:-$PWD}"
+        DOCKER_EXTRA_MOUNTS=()
+        DOCKER_USER_ARGS=(--user "$(id -u):$(id -g)")
+
+        # Rewrite host credential paths inside $GITHUB_WORKSPACE to /data/... or mount read-only.
+        if [ -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" ] && [ -f "${GOOGLE_APPLICATION_CREDENTIALS}" ]; then
+          case "${GOOGLE_APPLICATION_CREDENTIALS}" in
+            "${WORKSPACE}/"*)
+              export GOOGLE_APPLICATION_CREDENTIALS="/data/${GOOGLE_APPLICATION_CREDENTIALS#${WORKSPACE}/}"
+              ;;
+            *)
+              DOCKER_EXTRA_MOUNTS+=(-v "${GOOGLE_APPLICATION_CREDENTIALS}:/run/secrets/gcp-creds.json:ro")
+              export GOOGLE_APPLICATION_CREDENTIALS="/run/secrets/gcp-creds.json"
+              ;;
+          esac
         fi
+        if [ -n "${SNOWFLAKE_PRIVATE_KEY_PATH:-}" ] && [ -f "${SNOWFLAKE_PRIVATE_KEY_PATH}" ]; then
+          case "${SNOWFLAKE_PRIVATE_KEY_PATH}" in
+            "${WORKSPACE}/"*)
+              export SNOWFLAKE_PRIVATE_KEY_PATH="/data/${SNOWFLAKE_PRIVATE_KEY_PATH#${WORKSPACE}/}"
+              ;;
+            *)
+              DOCKER_EXTRA_MOUNTS+=(-v "${SNOWFLAKE_PRIVATE_KEY_PATH}:/run/secrets/snowflake.p8:ro")
+              export SNOWFLAKE_PRIVATE_KEY_PATH="/run/secrets/snowflake.p8"
+              ;;
+          esac
+        fi
+
         ARGS=("${ZP_CMD}")
-        DOCKER_USER_ARGS=()
         if [ "${ZP_CMD}" = "check-license" ] || [ "${ZP_CMD}" = "license-info" ]; then
-          ARGS+=(--subdomain "${ZENDESK_SUBDOMAIN}")
+          if [ -n "${ZENDESK_SUBDOMAIN:-}" ]; then
+            ARGS+=(--subdomain "${ZENDESK_SUBDOMAIN}")
+          fi
         else
-          ARGS+=(--subdomain "${ZENDESK_SUBDOMAIN}" --auth-mode "${ZP_AUTH_MODE}")
+          if [ -z "${ZENDESK_SUBDOMAIN:-}" ]; then
+            echo "::error::Input 'subdomain' is required for command '${ZP_CMD}'" >&2
+            exit 1
+          fi
+          ARGS+=(--subdomain "${ZENDESK_SUBDOMAIN}" --auth-mode "${ZP_AUTH_MODE}" --support-type-scope "${ZP_SCOPE}")
           if [ "${ZP_LOG_HOSTS}" = "true" ]; then ARGS+=(--log-http-hosts); fi
         fi
 
         if [ "${ZP_CMD}" = "sync" ]; then
-          ARGS+=(--dest "${ZP_DEST}" --support-type-scope "${ZP_SCOPE}" --max-custom-field-columns "${ZP_MAX_CF}")
+          ARGS+=(--dest "${ZP_DEST}" --max-custom-field-columns "${ZP_MAX_CF}")
           if [ -n "${ZP_SINCE_DAYS}" ]; then ARGS+=(--since-days "${ZP_SINCE_DAYS}"); fi
           if [ "${ZP_EXCLUDE_COMMENTS}" = "true" ]; then ARGS+=(--exclude-comments); fi
           if [ "${ZP_EXCLUDE_FREE_TEXT}" = "true" ]; then ARGS+=(--exclude-free-text); fi
@@ -228,24 +291,32 @@ runs:
           if [ -n "${ZP_MAX_RUNTIME}" ]; then ARGS+=(--max-runtime-minutes "${ZP_MAX_RUNTIME}"); fi
           if [ "${ZP_FULL}" = "true" ]; then ARGS+=(--full-refresh); fi
           if [ "${ZP_DEST}" = "parquet" ]; then
-            mkdir -p "${GITHUB_WORKSPACE:-$PWD}/out"
-            DOCKER_USER_ARGS=(--user "$(id -u):$(id -g)")
+            mkdir -p "${WORKSPACE}/out"
             ARGS+=(--output-dir /data/out)
           fi
         fi
 
+        DOCKER_ENV_ARGS=()
+        for var in \
+          ZENDESK_SUBDOMAIN ZENDESK_CLIENT_ID ZENDESK_CLIENT_SECRET ZENDESK_OAUTH_SCOPE \
+          ZENDESK_EMAIL ZENDESK_API_TOKEN \
+          ZENDESKPIPE_LICENSE_KEY ZENDESKPIPE_PII_SALT \
+          ZENDESKPIPE_S3_URI S3_ENDPOINT_URL AWS_REGION AWS_DEFAULT_REGION \
+          AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN \
+          POSTGRES_DSN PG_SCHEMA BQ_PROJECT BQ_DATASET BQ_LOCATION GOOGLE_APPLICATION_CREDENTIALS \
+          SNOWFLAKE_ACCOUNT SNOWFLAKE_USER SNOWFLAKE_PASSWORD \
+          SNOWFLAKE_PRIVATE_KEY_PATH SNOWFLAKE_PRIVATE_KEY_PASSPHRASE \
+          SNOWFLAKE_DATABASE SNOWFLAKE_SCHEMA SNOWFLAKE_WAREHOUSE SNOWFLAKE_ROLE; do
+          if [ -n "${!var:-}" ]; then
+            DOCKER_ENV_ARGS+=(-e "${var}")
+          fi
+        done
+
         set +e
         docker run --rm "${DOCKER_USER_ARGS[@]}" \
-          -v "${GITHUB_WORKSPACE:-$PWD}:/data" \
-          -e ZENDESK_SUBDOMAIN -e ZENDESK_CLIENT_ID -e ZENDESK_CLIENT_SECRET -e ZENDESK_OAUTH_SCOPE \
-          -e ZENDESK_EMAIL -e ZENDESK_API_TOKEN \
-          -e ZENDESKPIPE_LICENSE_KEY -e ZENDESKPIPE_PII_SALT \
-          -e ZENDESKPIPE_S3_URI -e S3_ENDPOINT_URL -e AWS_REGION \
-          -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN \
-          -e POSTGRES_DSN -e PG_SCHEMA -e BQ_PROJECT -e BQ_DATASET -e BQ_LOCATION -e GOOGLE_APPLICATION_CREDENTIALS \
-          -e SNOWFLAKE_ACCOUNT -e SNOWFLAKE_USER -e SNOWFLAKE_PASSWORD \
-          -e SNOWFLAKE_PRIVATE_KEY_PATH -e SNOWFLAKE_PRIVATE_KEY_PASSPHRASE \
-          -e SNOWFLAKE_DATABASE -e SNOWFLAKE_SCHEMA -e SNOWFLAKE_WAREHOUSE -e SNOWFLAKE_ROLE \
+          -v "${WORKSPACE}:/data" \
+          "${DOCKER_EXTRA_MOUNTS[@]}" \
+          "${DOCKER_ENV_ARGS[@]}" \
           "${ZP_IMAGE}" "${ARGS[@]}"
         RC=$?
         set -e

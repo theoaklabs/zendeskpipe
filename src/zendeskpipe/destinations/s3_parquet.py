@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -32,7 +33,8 @@ def parse_s3_uri(s3_uri: str) -> tuple[str, str]:
     parsed = urlparse(s3_uri)
     if parsed.scheme != "s3" or not parsed.netloc:
         raise ValueError(f"Invalid S3 URI '{s3_uri}'. Expected s3://<bucket>/<prefix>.")
-    return parsed.netloc, parsed.path.strip("/")
+    prefix = re.sub(r"/+", "/", parsed.path).strip("/")
+    return parsed.netloc, prefix
 
 
 class S3ParquetDestination:
@@ -96,12 +98,24 @@ class S3ParquetDestination:
                 raise OSError(f"Expected state file at '{path}', got {info.type}.")
             with self.fs.open_input_stream(path) as fh:
                 return SyncState.from_dict(json.loads(fh.read().decode("utf-8")))
-        except (FileNotFoundError, json.JSONDecodeError):
+        except FileNotFoundError:
             return SyncState()
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(
+                f"Failed to read S3 state file '{path}': {exc}. "
+                "Inspect/restore the object or explicitly remove it before running --full-refresh."
+            ) from exc
 
     def save_state(self, state: SyncState) -> None:
+        path = self._state_path()
+        parent = path.rsplit("/", 1)[0]
+        if parent and parent != path:
+            try:
+                self.fs.create_dir(parent, recursive=True)
+            except OSError:
+                pass
         data = json.dumps(state.to_dict(), indent=2, sort_keys=True).encode("utf-8")
-        with self.fs.open_output_stream(self._state_path()) as fh:
+        with self.fs.open_output_stream(path) as fh:
             fh.write(data)
 
     def write_chunk(self, table_name: str, rows: list[dict[str, Any]], schema: pa.Schema) -> None:
@@ -138,25 +152,22 @@ class S3ParquetDestination:
             return
         pk = TABLE_PRIMARY_KEYS[table_name]
         base_schema = self._schemas.get(table_name)
+        is_partitioned = self.partition_by_month and table_name in PARTITIONED_TABLES
 
+        # Clean up legacy unpartitioned root stub when writing partitioned output.
+        if is_partitioned and any(pkey for pkey in table_dirty):
+            root_stub = self._object_path(f"{table_name}/part-00000.parquet")
+            try:
+                info = self.fs.get_file_info(root_stub)
+                if info.type == pafs.FileType.File:
+                    self.fs.delete_file(root_stub)
+            except OSError:
+                pass
+
+        incoming_by_part: dict[str, list[dict[str, Any]]] = {}
+        unified = base_schema
         for pkey, stage_files in sorted(table_dirty.items()):
-            rel = f"{table_name}/{pkey}/part-00000.parquet" if pkey else f"{table_name}/part-00000.parquet"
-            obj_path = self._object_path(rel)
-            unified = base_schema
-            merged_by_pk: dict[Any, dict[str, Any]] = {}
-
-            existing_tbl = self._read_existing_parquet(obj_path)
-            if existing_tbl is not None:
-                unified = (
-                    unify_arrow_schemas(existing_tbl.schema, unified)
-                    if unified is not None
-                    else existing_tbl.schema
-                )
-                for row in existing_tbl.to_pylist():
-                    k = row.get(pk)
-                    if k is not None:
-                        merged_by_pk[k] = row
-
+            rows_part: list[dict[str, Any]] = []
             for sf in stage_files:
                 chunk_tbl = pq.read_table(sf)
                 unified = (
@@ -164,28 +175,147 @@ class S3ParquetDestination:
                     if unified is not None
                     else chunk_tbl.schema
                 )
-                for row in chunk_tbl.to_pylist():
-                    k = row.get(pk)
-                    if k is None:
-                        continue
-                    prev = merged_by_pk.get(k)
-                    if prev is not None and table_name == "tickets":
-                        merged_by_pk[k] = merge_ticket_row(prev, row)
-                    else:
-                        merged_by_pk[k] = row
+                rows_part.extend(chunk_tbl.to_pylist())
                 try:
                     sf.unlink()
                 except OSError:
                     pass
+            if rows_part:
+                incoming_by_part[pkey] = rows_part
 
-            if not merged_by_pk or unified is None:
+        if not incoming_by_part:
+            return
+
+        # Cross-partition relocation for rows missing created_at (or scrubbed tickets).
+        if is_partitioned:
+            fallback_pks: dict[Any, str] = {}
+            for pkey, part_rows in incoming_by_part.items():
+                for row in part_rows:
+                    if row.get(pk) is None:
+                        continue
+                    needs_scan = (
+                        (table_name == "tickets" and (bool(row.get("is_scrubbed")) or row.get("created_at") is None))
+                        or (table_name != "tickets" and row.get("created_at") is None)
+                        or pkey == "year=unknown/month=unknown"
+                    )
+                    if needs_scan:
+                        fallback_pks[row[pk]] = pkey
+
+            if fallback_pks:
+                # 1. Relocate fallback rows when the same PK also arrived in another partition this run.
+                incoming_pk_home: dict[Any, str] = {}
+                for pkey, part_rows in sorted(incoming_by_part.items()):
+                    if pkey == "year=unknown/month=unknown":
+                        continue
+                    for r in part_rows:
+                        rk = r.get(pk)
+                        if rk is None:
+                            continue
+                        if rk in fallback_pks and fallback_pks[rk] == pkey:
+                            continue
+                        if table_name == "tickets" and bool(r.get("is_scrubbed")):
+                            continue
+                        incoming_pk_home.setdefault(rk, pkey)
+
+                for k, home_pkey in incoming_pk_home.items():
+                    if k not in fallback_pks or fallback_pks[k] == home_pkey:
+                        continue
+                    src_pkey = fallback_pks.pop(k)
+                    src_rows = incoming_by_part.get(src_pkey, [])
+                    kept_src: list[dict[str, Any]] = []
+                    relocated: list[dict[str, Any]] = []
+                    for r in src_rows:
+                        if r.get(pk) == k:
+                            relocated.append(r)
+                        else:
+                            kept_src.append(r)
+                    if kept_src:
+                        incoming_by_part[src_pkey] = kept_src
+                    else:
+                        incoming_by_part.pop(src_pkey, None)
+                    if relocated:
+                        incoming_by_part.setdefault(home_pkey, []).extend(relocated)
+
+            if fallback_pks:
+                table_path = self._object_path(table_name)
+                try:
+                    infos = self.fs.get_file_info(
+                        pafs.FileSelector(table_path, recursive=True, allow_not_found=True)
+                    )
+                except FileNotFoundError:
+                    infos = []
+                for info in sorted(infos, key=lambda i: i.path):
+                    if info.type != pafs.FileType.File or not info.path.endswith("/part-00000.parquet"):
+                        continue
+                    rel_part = info.path[len(table_path) :].strip("/")
+                    if "/" not in rel_part:
+                        continue
+                    existing_pkey = rel_part.rsplit("/", 1)[0]
+                    try:
+                        with self.fs.open_input_file(info.path) as fh:
+                            pk_tbl = pq.read_table(fh, columns=[pk])
+                    except Exception:
+                        continue
+                    found = {
+                        k
+                        for k in (set(pk_tbl.column(pk).to_pylist()) & set(fallback_pks.keys()))
+                        if fallback_pks[k] != existing_pkey
+                    }
+                    if not found:
+                        continue
+                    relocated_disk: list[dict[str, Any]] = []
+                    for k in list(found):
+                        src_pkey = fallback_pks.pop(k)
+                        src_rows = incoming_by_part.get(src_pkey, [])
+                        kept_src = []
+                        for r in src_rows:
+                            if r.get(pk) == k:
+                                relocated_disk.append(r)
+                            else:
+                                kept_src.append(r)
+                        if kept_src:
+                            incoming_by_part[src_pkey] = kept_src
+                        else:
+                            incoming_by_part.pop(src_pkey, None)
+                    if relocated_disk:
+                        incoming_by_part.setdefault(existing_pkey, []).extend(relocated_disk)
+
+        for pkey, part_rows in sorted(incoming_by_part.items()):
+            rel = f"{table_name}/{pkey}/part-00000.parquet" if pkey else f"{table_name}/part-00000.parquet"
+            obj_path = self._object_path(rel)
+            part_unified = unified
+            merged_by_pk: dict[Any, dict[str, Any]] = {}
+
+            existing_tbl = self._read_existing_parquet(obj_path)
+            if existing_tbl is not None:
+                part_unified = (
+                    unify_arrow_schemas(existing_tbl.schema, part_unified)
+                    if part_unified is not None
+                    else existing_tbl.schema
+                )
+                for row in existing_tbl.to_pylist():
+                    k = row.get(pk)
+                    if k is not None:
+                        merged_by_pk[k] = row
+
+            for row in part_rows:
+                k = row.get(pk)
+                if k is None:
+                    continue
+                prev = merged_by_pk.get(k)
+                if prev is not None and table_name == "tickets":
+                    merged_by_pk[k] = merge_ticket_row(prev, row)
+                else:
+                    merged_by_pk[k] = row
+
+            if not merged_by_pk or part_unified is None:
                 continue
 
             ordered_rows = [
-                {f.name: align_row_value(row.get(f.name), f.type) for f in unified}
+                {f.name: align_row_value(row.get(f.name), f.type) for f in part_unified}
                 for _, row in sorted(merged_by_pk.items(), key=lambda kv: str(kv[0]))
             ]
-            final_tbl = rows_to_typed_table(ordered_rows, unified)
+            final_tbl = rows_to_typed_table(ordered_rows, part_unified)
             fd, tmp_name = tempfile.mkstemp(prefix=".zp_s3_out_", suffix=".parquet", dir=str(self._stage_root))
             os.close(fd)
             try:
@@ -214,7 +344,12 @@ class S3ParquetDestination:
         if any(i.type == pafs.FileType.File and i.path.endswith(".parquet") for i in infos):
             return
 
-        obj_path = self._object_path(f"{table_name}/part-00000.parquet")
+        rel = (
+            f"{table_name}/year=unknown/month=unknown/part-00000.parquet"
+            if (self.partition_by_month and table_name in PARTITIONED_TABLES)
+            else f"{table_name}/part-00000.parquet"
+        )
+        obj_path = self._object_path(rel)
         empty_tbl = rows_to_typed_table([], schema)
         fd, tmp_name = tempfile.mkstemp(prefix=".zp_s3_empty_", suffix=".parquet", dir=str(self._stage_root))
         os.close(fd)

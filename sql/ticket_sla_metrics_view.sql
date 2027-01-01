@@ -88,8 +88,12 @@ SELECT
     a.is_breached,
     COALESCE(l.last_lifecycle_event = 'fulfill', FALSE) AS is_fulfilled,
     COALESCE(l.last_lifecycle_event = 'pause', FALSE) AS is_paused,
-    (NOT COALESCE(l.last_lifecycle_event = 'fulfill', FALSE) AND a.activated_at IS NOT NULL) AS is_in_flight,
+    (
+        NOT COALESCE(l.last_lifecycle_event = 'fulfill', FALSE)
+        AND (a.activated_at IS NOT NULL OR a.is_breached OR l.last_lifecycle_event = 'pause')
+    ) AS is_in_flight,
     CASE
+        WHEN s.sla_policy_id IS NULL THEN 'no_sla'
         WHEN COALESCE(l.last_lifecycle_event = 'fulfill', FALSE) AND a.is_breached THEN 'breached_fulfilled'
         WHEN COALESCE(l.last_lifecycle_event = 'fulfill', FALSE) AND NOT a.is_breached THEN 'achieved'
         WHEN NOT COALESCE(l.last_lifecycle_event = 'fulfill', FALSE) AND a.is_breached THEN 'breached_in_flight'

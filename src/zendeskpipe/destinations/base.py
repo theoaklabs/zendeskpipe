@@ -85,7 +85,7 @@ def rows_to_typed_table(
 
 
 def unify_arrow_schemas(left: pa.Schema, right: pa.Schema) -> pa.Schema:
-    """Unify two PyArrow schemas safely (widening type conflicts to string)."""
+    """Unify two PyArrow schemas safely (numeric/timestamp promotion, else string)."""
     merged_fields: list[pa.Field] = []
     left_map = {f.name: f.type for f in left}
     right_map = {f.name: f.type for f in right}
@@ -104,6 +104,12 @@ def unify_arrow_schemas(left: pa.Schema, right: pa.Schema) -> pa.Schema:
             merged_fields.append(pa.field(name, rt))
         elif pa.types.is_null(rt):
             merged_fields.append(pa.field(name, lt))
+        elif (pa.types.is_integer(lt) and pa.types.is_floating(rt)) or (
+            pa.types.is_floating(lt) and pa.types.is_integer(rt)
+        ):
+            merged_fields.append(pa.field(name, pa.float64()))
+        elif pa.types.is_timestamp(lt) and pa.types.is_timestamp(rt):
+            merged_fields.append(pa.field(name, pa.timestamp("us", tz="UTC")))
         else:
             merged_fields.append(pa.field(name, pa.string()))
     return pa.schema(merged_fields)
@@ -114,4 +120,6 @@ def align_row_value(val: Any, target_type: pa.DataType) -> Any:
         return None
     if pa.types.is_string(target_type) and not isinstance(val, str):
         return str(val)
+    if pa.types.is_floating(target_type) and isinstance(val, int) and not isinstance(val, bool):
+        return float(val)
     return val

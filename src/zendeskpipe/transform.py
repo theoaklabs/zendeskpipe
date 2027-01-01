@@ -17,8 +17,69 @@ SAFE_CF_COL_RE = re.compile(r"^cf_[a-z0-9_]{1,60}$")
 RESERVED_EVENT_KEYS = frozenset(
     {"id", "via", "via_reference_id", "event_type", "added_tags", "removed_tags"}
 )
-FREE_TEXT_CUSTOM_TYPES = frozenset({"text", "textarea", "regexp", "partialcreditcard"})
-FREE_TEXT_HISTORY_FIELDS = frozenset({"subject", "description"})
+FREE_TEXT_CUSTOM_TYPES = frozenset({"text", "textarea", "regexp", "partialcreditcard", "creditcard"})
+FREE_TEXT_HISTORY_FIELDS = frozenset(
+    {
+        "subject",
+        "raw_subject",
+        "description",
+        "comment",
+        "satisfaction_comment",
+        "satisfaction_reason",
+        "recipient",
+        "current_collaborators",
+        "cc",
+        "email_ccs",
+        "followers",
+    }
+)
+PII_HISTORY_FIELDS = frozenset(
+    {"recipient", "current_collaborators", "cc", "email_ccs", "followers"}
+)
+STRUCTURED_HISTORY_FIELDS = frozenset(
+    {
+        "status",
+        "priority",
+        "type",
+        "group_id",
+        "assignee_id",
+        "organization_id",
+        "requester_id",
+        "brand_id",
+        "ticket_form_id",
+        "tags",
+        "satisfaction_score",
+        "satisfaction_probability",
+        "problem_id",
+        "due_at",
+        "custom_status_id",
+        "sharing_agreement_id",
+        "locale_id",
+        "via_id",
+        "is_public",
+        "custom_ticket_fields",
+    }
+)
+INT64_MIN = -(1 << 63)
+INT64_MAX = (1 << 63) - 1
+
+
+def _sanitize_json_value(val: Any) -> Any:
+    """Recursively strip NUL bytes and convert non-finite floats (NaN/Inf) to None."""
+    if isinstance(val, str):
+        return val.replace("\x00", "") if "\x00" in val else val
+    if isinstance(val, float):
+        return val if math.isfinite(val) else None
+    if isinstance(val, dict):
+        return {_sanitize_json_value(k): _sanitize_json_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_sanitize_json_value(item) for item in val]
+    return val
+
+
+def safe_json_dumps(val: Any, *, sort_keys: bool = False) -> str:
+    """Serialize RFC-8259 compliant JSON (no NUL bytes, no NaN/Infinity)."""
+    return json.dumps(_sanitize_json_value(val), sort_keys=sort_keys, allow_nan=False)
 
 
 def strip_nul(val: Any) -> Any:
@@ -93,7 +154,8 @@ def parse_float(raw: Any) -> float | None:
     if raw is None or raw == "" or isinstance(raw, bool):
         return None
     try:
-        return float(raw)
+        val = float(raw)
+        return val if math.isfinite(val) else None
     except (ValueError, TypeError):
         return None
 
@@ -502,7 +564,15 @@ def _coerce_cf_value(raw: Any, arrow_type: pa.DataType) -> Any:
     if raw is None:
         return None
     if pa.types.is_int64(arrow_type):
-        return parse_int(raw)
+        iv = parse_int(raw)
+        if iv is not None and not (INT64_MIN <= iv <= INT64_MAX):
+            print(
+                f"[ZendeskPipe] WARNING: integer custom field value {iv} exceeds int64 range; "
+                "storing NULL in typed column (preserved in custom_fields_json).",
+                file=sys.stderr,
+            )
+            return None
+        return iv
     if pa.types.is_float64(arrow_type):
         return parse_float(raw)
     if pa.types.is_boolean(arrow_type):
@@ -510,7 +580,7 @@ def _coerce_cf_value(raw: Any, arrow_type: pa.DataType) -> Any:
     if pa.types.is_date32(arrow_type):
         return parse_date(raw)
     if isinstance(raw, (list, dict)):
-        return strip_nul(json.dumps(raw, sort_keys=True))
+        return safe_json_dumps(raw, sort_keys=True)
     return strip_nul(str(raw))
 
 
@@ -520,6 +590,7 @@ def transform_ticket(
     *,
     synced_at: datetime,
     exclude_free_text: bool = False,
+    hash_user_pii: bool = False,
 ) -> dict[str, Any]:
     status = strip_nul(raw.get("status"))
     subject_raw = strip_nul(raw.get("subject"))
@@ -529,7 +600,7 @@ def transform_ticket(
     via_source = via.get("source") if isinstance(via.get("source"), dict) else {}
     via_from = via_source.get("from")
     if isinstance(via_from, dict):
-        via_from_str = strip_nul(json.dumps(via_from, sort_keys=True))
+        via_from_str = safe_json_dumps(via_from, sort_keys=True)
     else:
         via_from_str = strip_nul(str(via_from)) if via_from is not None else None
 
@@ -597,7 +668,7 @@ def transform_ticket(
         "type": strip_nul(raw.get("type")),
         "priority": strip_nul(raw.get("priority")),
         "via_channel": extract_via_channel(raw.get("via")),
-        "via_source_from": None if exclude_free_text else via_from_str,
+        "via_source_from": None if (exclude_free_text or hash_user_pii) else via_from_str,
         "requester_id": parse_int(raw.get("requester_id")),
         "submitter_id": parse_int(raw.get("submitter_id")),
         "assignee_id": parse_int(raw.get("assignee_id")),
@@ -609,10 +680,10 @@ def transform_ticket(
         "is_public": parse_bool(raw.get("is_public")),
         "has_incidents": parse_bool(raw.get("has_incidents")),
         "allow_channelback": parse_bool(raw.get("allow_channelback")),
-        "tags_json": json.dumps(tags),
+        "tags_json": safe_json_dumps(tags),
         "satisfaction_score": strip_nul(sat.get("score")),
         "satisfaction_comment": None if exclude_free_text else strip_nul(sat.get("comment")),
-        "custom_fields_json": json.dumps(cf_json_map, sort_keys=True),
+        "custom_fields_json": safe_json_dumps(cf_json_map, sort_keys=True),
         "due_at": parse_timestamp(raw.get("due_at")),
         "created_at": parse_timestamp(raw.get("created_at")),
         "updated_at": parse_timestamp(raw.get("updated_at")),
@@ -669,10 +740,12 @@ def transform_metric_set(raw: dict[str, Any], *, synced_at: datetime) -> dict[st
 
 
 def transform_ticket_metric_event(raw: dict[str, Any], *, synced_at: datetime) -> dict[str, Any]:
+    sla_raw = raw.get("sla")
+    group_sla_raw = raw.get("group_sla")
     sla = (
-        raw.get("sla")
-        if isinstance(raw.get("sla"), dict)
-        else (raw.get("group_sla") if isinstance(raw.get("group_sla"), dict) else {})
+        sla_raw
+        if (isinstance(sla_raw, dict) and bool(sla_raw))
+        else (group_sla_raw if isinstance(group_sla_raw, dict) else {})
     )
     policy = sla.get("policy") if isinstance(sla.get("policy"), dict) else sla
     status_obj = raw.get("status") if isinstance(raw.get("status"), dict) else {}
@@ -702,6 +775,7 @@ def transform_ticket_event(
     synced_at: datetime,
     include_comments: bool = True,
     exclude_free_text: bool = False,
+    hash_user_pii: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Parse dynamic-key Create/Change events & Comment events cleanly."""
     history_rows: list[dict[str, Any]] = []
@@ -748,22 +822,24 @@ def transform_ticket_event(
                     return kept_list
                 return None
 
+            def _is_allowed_structured_field(fname: str) -> bool:
+                cfid = parse_int(fname)
+                if cfid is not None:
+                    return cfid in field_catalog.by_id and str(cfid) not in field_catalog.free_text_field_ids
+                return fname in STRUCTURED_HISTORY_FIELDS
+
             def _touches_redacted_field(ev_child: dict[str, Any]) -> bool:
                 for ck in ev_child:
                     if ck in RESERVED_EVENT_KEYS or ck == "previous_value":
                         continue
                     fname = strip_nul(str(ck))
-                    cfid = parse_int(fname)
-                    if (
-                        fname in FREE_TEXT_HISTORY_FIELDS
-                        or fname in field_catalog.free_text_field_ids
-                        or fname == "custom_ticket_fields"
-                        or (cfid is not None and cfid not in field_catalog.by_id)
-                    ):
+                    if exclude_free_text and (fname == "custom_ticket_fields" or not _is_allowed_structured_field(fname)):
+                        return True
+                    if hash_user_pii and fname in PII_HISTORY_FIELDS:
                         return True
                 return False
 
-            child_touches_redacted = exclude_free_text and _touches_redacted_field(child)
+            child_touches_redacted = (exclude_free_text or hash_user_pii) and _touches_redacted_field(child)
 
             for key, val in child.items():
                 if key in RESERVED_EVENT_KEYS:
@@ -776,44 +852,41 @@ def transform_ticket_event(
                 if exclude_free_text and field_name == "custom_ticket_fields":
                     filtered = _filter_custom_field_container(val)
                     new_val = (
-                        json.dumps(strip_nul_recursive(filtered), sort_keys=True)
+                        safe_json_dumps(filtered, sort_keys=True)
                         if filtered is not None
                         else None
                     )
-                elif exclude_free_text and field_name == "previous_value":
+                elif (exclude_free_text or hash_user_pii) and field_name == "previous_value":
                     if isinstance(val, dict):
-                        cleaned_prev = {
-                            pk: pv
-                            for pk, pv in val.items()
-                            if (
-                                str(pk) not in FREE_TEXT_HISTORY_FIELDS
-                                and str(pk) not in field_catalog.free_text_field_ids
-                                and (parse_int(pk) is None or parse_int(pk) in field_catalog.by_id)
-                            )
-                        }
-                        if "custom_ticket_fields" in cleaned_prev:
+                        cleaned_prev = {}
+                        for pk, pv in val.items():
+                            pk_s = str(pk)
+                            if hash_user_pii and pk_s in PII_HISTORY_FIELDS:
+                                continue
+                            if exclude_free_text and pk_s != "custom_ticket_fields" and not _is_allowed_structured_field(pk_s):
+                                continue
+                            cleaned_prev[pk] = pv
+                        if exclude_free_text and "custom_ticket_fields" in cleaned_prev:
                             filt_cf = _filter_custom_field_container(cleaned_prev["custom_ticket_fields"])
                             if filt_cf is None:
                                 del cleaned_prev["custom_ticket_fields"]
                             else:
                                 cleaned_prev["custom_ticket_fields"] = filt_cf
-                        new_val = json.dumps(strip_nul_recursive(cleaned_prev), sort_keys=True)
+                        new_val = safe_json_dumps(cleaned_prev, sort_keys=True)
                     elif child_touches_redacted:
                         new_val = None
                     elif isinstance(val, list):
-                        new_val = json.dumps(strip_nul_recursive(val), sort_keys=True)
+                        new_val = safe_json_dumps(val, sort_keys=True)
                     elif val is None:
                         new_val = None
                     else:
                         new_val = strip_nul(str(val))
-                elif exclude_free_text and (
-                    field_name in FREE_TEXT_HISTORY_FIELDS
-                    or field_name in field_catalog.free_text_field_ids
-                    or (fid is not None and meta is None)
+                elif (exclude_free_text and not _is_allowed_structured_field(field_name)) or (
+                    hash_user_pii and field_name in PII_HISTORY_FIELDS
                 ):
                     new_val = None
                 elif isinstance(val, (list, dict)):
-                    new_val = json.dumps(strip_nul_recursive(val), sort_keys=True)
+                    new_val = safe_json_dumps(val, sort_keys=True)
                 elif val is None:
                     new_val = None
                 else:
@@ -889,7 +962,7 @@ def transform_user(
         "is_active": parse_bool(raw.get("active")),
         "is_suspended": parse_bool(raw.get("suspended")),
         "is_verified": parse_bool(raw.get("verified")),
-        "tags_json": json.dumps(tags),
+        "tags_json": safe_json_dumps(tags),
         "created_at": parse_timestamp(raw.get("created_at")),
         "updated_at": parse_timestamp(raw.get("updated_at")),
         "last_login_at": parse_timestamp(raw.get("last_login_at")),
@@ -912,12 +985,12 @@ def transform_organization(
         "name": strip_nul(raw.get("name")),
         "notes": None if exclude_free_text else strip_nul(raw.get("notes")),
         "details": None if exclude_free_text else strip_nul(raw.get("details")),
-        "domain_names_json": json.dumps(domains),
+        "domain_names_json": safe_json_dumps(domains),
         "group_id": parse_int(raw.get("group_id")),
         "shared_tickets": parse_bool(raw.get("shared_tickets")),
         "shared_comments": parse_bool(raw.get("shared_comments")),
-        "tags_json": json.dumps(tags),
-        "organization_fields_json": "{}" if exclude_free_text else json.dumps(strip_nul_recursive(org_fields), sort_keys=True),
+        "tags_json": safe_json_dumps(tags),
+        "organization_fields_json": "{}" if exclude_free_text else safe_json_dumps(org_fields, sort_keys=True),
         "created_at": parse_timestamp(raw.get("created_at")),
         "updated_at": parse_timestamp(raw.get("updated_at")),
         "synced_at": synced_at,
@@ -969,15 +1042,18 @@ def transform_ticket_field(
     fid = parse_int(raw.get("id"))
     meta = field_catalog.by_id.get(fid) if fid is not None else None
     options = raw.get("custom_field_options") if isinstance(raw.get("custom_field_options"), list) else []
+    included_cols = {name for name, _ in field_catalog.column_specs}
     return {
         "field_id": fid,
         "title": strip_nul(raw.get("title")),
         "field_type": strip_nul(raw.get("type")),
-        "warehouse_column_name": meta.column_name if (meta and meta.is_custom) else None,
+        "warehouse_column_name": (
+            meta.column_name if (meta and meta.is_custom and meta.column_name in included_cols) else None
+        ),
         "is_active": parse_bool(raw.get("active")),
         "is_required": parse_bool(raw.get("required")),
         "is_custom": meta.is_custom if meta else False,
-        "options_json": json.dumps(strip_nul_recursive(options), sort_keys=True),
+        "options_json": safe_json_dumps(options, sort_keys=True),
         "created_at": parse_timestamp(raw.get("created_at")),
         "updated_at": parse_timestamp(raw.get("updated_at")),
         "synced_at": synced_at,

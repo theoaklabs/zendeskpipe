@@ -31,7 +31,7 @@ SELECT
     ) AS avg_elapsed_minutes,
     ROUND(AVG(m.business_minutes), 1) AS avg_business_minutes,
     ROUND(AVG(m.calendar_minutes), 1) AS avg_calendar_minutes,
-    ROUND(AVG(m.sla_target_minutes), 1) AS avg_target_minutes
+    ROUND(AVG(COALESCE(m.sla_target_minutes, m.sla_target_seconds / 60.0)), 1) AS avg_target_minutes
 FROM ticket_sla_metrics m
 JOIN tickets t ON t.ticket_id = m.ticket_id
 LEFT JOIN groups g ON g.group_id = t.group_id

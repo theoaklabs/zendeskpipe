@@ -9,7 +9,7 @@ ZendeskPipe is engineered as a **zero-egress Customer-VPC runner**. It runs insi
    gh attestation verify oci://ghcr.io/theoaklabs/zendeskpipe:v1 --owner theoaklabs
    ```
 2. **Audit Outbound Egress Live:**
-   Pass `--log-http-hosts` to `doctor`, `audit`, or `sync` to print every outbound hostname contacted during execution.
+   Pass `--log-http-hosts` to `doctor`, `audit`, or `sync` to print every Zendesk HTTP client hostname contacted during execution.
 3. **Offline License Verification:**
    `ZP1.*` Ed25519 license keys are verified 100% locally with zero network requests.
 4. **Confidential OAuth Least Privilege:**

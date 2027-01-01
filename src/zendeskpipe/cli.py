@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -18,6 +19,31 @@ from zendeskpipe.destinations.s3_parquet import S3ParquetDestination
 from zendeskpipe.license import LicenseError, verify_license_key
 from zendeskpipe.pipeline import SyncConfig, run_sync
 from zendeskpipe.zendesk_client import ZendeskAPIError, ZendeskClient
+
+
+def _redact_secrets(message: str, extra_secrets: list[str | None] | None = None) -> str:
+    """Strip DSN passwords, password= key/value pairs, and configured secret values from error text."""
+    text = str(message)
+    # Redact URI userinfo passwords (e.g., postgresql://user:pass@host)
+    text = re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:@/\s]+:)([^@/\s]+)(@)", r"\1***\3", text)
+    # Redact key=value password patterns
+    text = re.sub(r"(?i)(password\s*=\s*)([^\s&;\"']+)", r"\1***", text)
+    candidates = [
+        os.environ.get("ZENDESK_CLIENT_SECRET"),
+        os.environ.get("ZENDESK_API_TOKEN"),
+        os.environ.get("POSTGRES_DSN"),
+        os.environ.get("SNOWFLAKE_PASSWORD"),
+        os.environ.get("SNOWFLAKE_PRIVATE_KEY_PASSPHRASE"),
+        os.environ.get("AWS_SECRET_ACCESS_KEY"),
+        os.environ.get("ZENDESKPIPE_LICENSE_KEY"),
+        os.environ.get("ZENDESKPIPE_PII_SALT"),
+    ]
+    if extra_secrets:
+        candidates.extend(extra_secrets)
+    for secret in candidates:
+        if secret and len(secret) >= 4:
+            text = text.replace(secret, "***")
+    return text
 
 
 def _build_client(
@@ -101,15 +127,15 @@ def main() -> None:
 @click.option("--sf-schema", envvar="SNOWFLAKE_SCHEMA", show_envvar=True, default="PUBLIC", show_default=True, help="Target Snowflake schema.")
 @click.option("--sf-warehouse", envvar="SNOWFLAKE_WAREHOUSE", show_envvar=True, default=None, help="Snowflake compute warehouse.")
 @click.option("--sf-role", envvar="SNOWFLAKE_ROLE", show_envvar=True, default=None, help="Optional Snowflake role.")
-@click.option("--since-days", type=int, default=None, help="Initial lookback window in days.")
+@click.option("--since-days", type=click.IntRange(min=1), default=None, help="Initial lookback window in days.")
 @click.option("--full-refresh", is_flag=True, default=False, help="Reset stream checkpoints and re-sync.")
 @click.option("--exclude-comments", is_flag=True, default=False, help="Skip fetching/storing ticket_comments.")
 @click.option("--exclude-free-text", is_flag=True, default=False, help="Null free-text fields and skip comments.")
 @click.option("--hash-user-pii", is_flag=True, default=False, help="Salted SHA-256 hash users.email/phone/name.")
 @click.option("--include-raw-custom-fields", is_flag=True, default=False, help="Emit companion cf_*_raw columns.")
-@click.option("--max-custom-field-columns", type=int, default=150, show_default=True, help="Max flattened cf_* columns (overflow kept in JSON).")
+@click.option("--max-custom-field-columns", type=click.IntRange(min=0), default=150, show_default=True, help="Max flattened cf_* columns (overflow kept in JSON).")
 @click.option("--partition-by-month/--no-partition-by-month", default=True, show_default=True, help="Partition large Parquet/S3 tables by year=YYYY/month=MM/.")
-@click.option("--max-runtime-minutes", type=float, default=None, help="Graceful budget stop (exit code 3).")
+@click.option("--max-runtime-minutes", type=click.FloatRange(min=0.0, min_open=True), default=None, help="Graceful budget stop (exit code 3).")
 @click.option("--license-key", envvar="ZENDESKPIPE_LICENSE_KEY", show_envvar=True, default=None, help="Offline Ed25519 ZP1 license key.")
 @click.option("--json-output", is_flag=True, default=False, help="Print machine-readable JSON summary.")
 def cmd_sync(
@@ -178,7 +204,12 @@ def cmd_sync(
         elif dest_key == "bigquery":
             if not bq_project:
                 raise click.UsageError("--bq-project (or BQ_PROJECT) is required for --dest bigquery.")
-            from zendeskpipe.destinations.bigquery import BigQueryDestination
+            try:
+                from zendeskpipe.destinations.bigquery import BigQueryDestination
+            except ModuleNotFoundError as exc:
+                raise click.UsageError(
+                    'BigQuery support requires the optional extra: pip install "zendeskpipe[bigquery]"'
+                ) from exc
 
             destination = BigQueryDestination(bq_project, bq_dataset, location=bq_location)
         elif dest_key == "snowflake":
@@ -186,7 +217,12 @@ def cmd_sync(
                 raise click.UsageError(
                     "Snowflake requires SNOWFLAKE_ACCOUNT, SNOWFLAKE_USER, SNOWFLAKE_DATABASE, and SNOWFLAKE_WAREHOUSE."
                 )
-            from zendeskpipe.destinations.snowflake import SnowflakeDestination
+            try:
+                from zendeskpipe.destinations.snowflake import SnowflakeDestination
+            except ModuleNotFoundError as exc:
+                raise click.UsageError(
+                    'Snowflake support requires the optional extra: pip install "zendeskpipe[snowflake]"'
+                ) from exc
 
             destination = SnowflakeDestination(
                 account=sf_account,
@@ -220,26 +256,43 @@ def cmd_sync(
             subdomain, auth_mode.lower(), client_id, client_secret, oauth_scope, email, api_token
         ) as client:
             result = run_sync(client, destination, entitlements, cfg)
+    except click.UsageError:
+        raise
     except OSError as exc:
-        if exc.errno == errno.EROFS:
+        safe_msg = _redact_secrets(str(exc), [client_secret, api_token, postgres_dsn, license_key])
+        if exc.errno == errno.EROFS and dest_key == "parquet":
             click.echo(
                 f"Output directory '{output_dir}' is mounted read-only. Remove ':ro' from the Docker volume mount "
-                f"and pass --user \"$(id -u):$(id -g)\". Details: {exc}",
+                f"and pass --user \"$(id -u):$(id -g)\". Details: {safe_msg}",
                 err=True,
             )
             sys.exit(1)
         if exc.errno in (errno.EACCES, errno.EPERM):
-            click.echo(
-                f"Permission denied writing to '{output_dir}'. If running in Docker, pass "
-                '--user "$(id -u):$(id -g)" (or make the host directory writable by uid 999). '
-                f"Details: {exc}",
-                err=True,
-            )
+            if dest_key == "parquet":
+                click.echo(
+                    f"Permission denied writing to '{output_dir}'. If running in Docker, pass "
+                    '--user "$(id -u):$(id -g)" (or make the host directory writable by uid 999). '
+                    f"Details: {safe_msg}",
+                    err=True,
+                )
+            else:
+                target_file = exc.filename or "credential/state file"
+                click.echo(
+                    f"Permission denied accessing '{target_file}'. If running in Docker, pass "
+                    '--user "$(id -u):$(id -g)" or ensure the file is readable by uid 999. '
+                    f"Details: {safe_msg}",
+                    err=True,
+                )
             sys.exit(1)
-        click.echo(f"Error: {exc}", err=True)
+        click.echo(f"Error: {safe_msg}", err=True)
         sys.exit(1)
-    except (LicenseError, ZendeskAPIError, ValueError) as exc:
-        click.echo(f"Error: {exc}", err=True)
+    except (LicenseError, ZendeskAPIError, ValueError, RuntimeError) as exc:
+        safe_msg = _redact_secrets(str(exc), [client_secret, api_token, postgres_dsn, license_key])
+        click.echo(f"Error: {safe_msg}", err=True)
+        sys.exit(1)
+    except Exception as exc:
+        safe_msg = _redact_secrets(str(exc), [client_secret, api_token, postgres_dsn, license_key])
+        click.echo(f"Error ({type(exc).__name__}): {safe_msg}", err=True)
         sys.exit(1)
     finally:
         if destination is not None:
@@ -273,7 +326,7 @@ def cmd_sync(
 
 @main.command("audit")
 @_auth_options
-@click.option("--days", type=int, default=30, show_default=True, help="Lookback window in days for active ticket counts.")
+@click.option("--days", type=click.IntRange(min=1), default=30, show_default=True, help="Lookback window in days for active ticket counts.")
 @click.option(
     "--support-type-scope",
     type=click.Choice(["all", "agent", "ai_agent"], case_sensitive=False),
@@ -301,8 +354,9 @@ def cmd_audit(
             subdomain, auth_mode.lower(), client_id, client_secret, oauth_scope, email, api_token
         ) as client:
             report = run_audit(client, days=days, support_type_scope=support_type_scope.lower())
-    except ZendeskAPIError as exc:
-        click.echo(f"Audit failed: {exc}", err=True)
+    except (ZendeskAPIError, ValueError) as exc:
+        safe_msg = _redact_secrets(str(exc), [client_secret, api_token])
+        click.echo(f"Audit failed: {safe_msg}", err=True)
         sys.exit(1)
 
     if json_output:
@@ -310,13 +364,17 @@ def cmd_audit(
     else:
         c = report["counts"]
         m = report["projected_monthly_mar"]
+        def _fmt_cnt(v):
+            return f"{v:,}" if isinstance(v, int) else "unavailable"
         click.echo(f"ZendeskPipe Audit: {report['subdomain']}.zendesk.com ({days}d)")
         click.echo(f"  Basis: {report['estimation_basis']}")
         click.echo(f"  Auth: {report['auth']['status']}")
         click.echo(
-            f"  Counts: {c['total_tickets']:,} total tickets | {c['active_tickets_period']:,} active ({days}d) | "
-            f"{c['total_users']:,} users | {c['total_organizations']:,} orgs | {c['ticket_fields']} fields"
+            f"  Counts: {_fmt_cnt(c['total_tickets'])} total tickets | {_fmt_cnt(c['active_tickets_period'])} active ({days}d) | "
+            f"{_fmt_cnt(c['total_users'])} users | {_fmt_cnt(c['total_organizations'])} orgs | {_fmt_cnt(c['ticket_fields'])} fields"
         )
+        for warn in report.get("warnings") or []:
+            click.echo(f"  [warning] {warn}")
         click.echo(f"  Projected Monthly MAR: ~{m['total_estimated_mar']:,}")
         click.echo(f"  Fivetran Standard Est.: ${report['fivetran_standard_estimate_usd']:,.2f}/mo ({report['fivetran_note']})")
         click.echo(f"  Zendesk Explore 50K Cap: {report['zendesk_explore_50k_cap']}")
@@ -345,8 +403,9 @@ def _run_doctor(
             auth_info = client.ensure_auth()
             probes = client.probe_endpoints(support_type_scope=support_type_scope.lower())
             hosts = client.contacted_hosts
-    except ZendeskAPIError as exc:
-        click.echo(f"Doctor failed: {exc}", err=True)
+    except (ZendeskAPIError, ValueError) as exc:
+        safe_msg = _redact_secrets(str(exc), [client_secret, api_token])
+        click.echo(f"Doctor failed: {safe_msg}", err=True)
         sys.exit(1)
 
     has_error = any(p["status"] == "ERROR" for p in probes)

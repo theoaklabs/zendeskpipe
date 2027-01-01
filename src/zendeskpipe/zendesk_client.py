@@ -15,7 +15,7 @@ from urllib.parse import urlencode, urlparse
 
 import httpx
 
-from zendeskpipe.license import normalize_subdomain
+from zendeskpipe.license import normalize_subdomain, validate_subdomain
 
 
 class ZendeskAPIError(RuntimeError):
@@ -132,9 +132,7 @@ class ZendeskClient:
         sleep_fn: Callable[[float], None] = time.sleep,
         warn_legacy: bool = True,
     ) -> None:
-        self.subdomain = normalize_subdomain(subdomain)
-        if not self.subdomain:
-            raise ValueError("Zendesk subdomain is required.")
+        self.subdomain = validate_subdomain(subdomain)
         self.expected_host = f"{self.subdomain}.zendesk.com"
         self.base_url = f"https://{self.expected_host}"
 
@@ -227,7 +225,17 @@ class ZendeskClient:
             return f"{self.base_url}{url}"
         parsed = urlparse(url)
         host = (parsed.hostname or "").lower()
-        if parsed.scheme != "https" or host != self.expected_host:
+        try:
+            port = parsed.port
+        except ValueError:
+            port = -1
+        has_userinfo = bool(parsed.username or parsed.password)
+        if (
+            parsed.scheme != "https"
+            or host != self.expected_host
+            or port not in (None, 443)
+            or has_userinfo
+        ):
             # Rewrite API-supplied pagination links safely onto our configured base URL.
             if parsed.path.startswith("/api/v2/"):
                 rebuilt = f"{self.base_url}{parsed.path}"
@@ -243,16 +251,38 @@ class ZendeskClient:
     def _fetch_oauth_token_locked(self) -> str:
         token_url = f"{self.base_url}/oauth/tokens"
         self._record_host(token_url)
-        resp = self._http.post(
-            token_url,
-            headers={"Accept": "application/json", "Content-Type": "application/json"},
-            json={
-                "grant_type": "client_credentials",
-                "client_id": self.client_id,
-                "client_secret": self.client_secret,
-                "scope": self.oauth_scope,
-            },
-        )
+        resp: httpx.Response | None = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                resp = self._http.post(
+                    token_url,
+                    headers={"Accept": "application/json", "Content-Type": "application/json"},
+                    json={
+                        "grant_type": "client_credentials",
+                        "client_id": self.client_id,
+                        "client_secret": self.client_secret,
+                        "scope": self.oauth_scope,
+                    },
+                )
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                if attempt >= self.max_retries:
+                    raise ZendeskAuthError(
+                        f"OAuth token transport error on {token_url}: {exc}"
+                    ) from exc
+                self._sleep(_parse_retry_after(None, attempt))
+                continue
+
+            if resp.status_code in {429} or resp.status_code >= 500:
+                if attempt >= self.max_retries:
+                    raise ZendeskAuthError(
+                        f"OAuth token request failed (HTTP {resp.status_code}): {resp.text[:300]}",
+                        status_code=resp.status_code,
+                    )
+                self._sleep(_parse_retry_after(resp.headers.get("Retry-After"), attempt))
+                continue
+            break
+
+        assert resp is not None
         if resp.status_code != 200:
             raise ZendeskAuthError(
                 f"OAuth token request failed (HTTP {resp.status_code}): {resp.text[:300]}",
@@ -265,6 +295,11 @@ class ZendeskClient:
                 "OAuth token response was not valid JSON.",
                 status_code=200,
             ) from exc
+        if not isinstance(payload, dict):
+            raise ZendeskAuthError(
+                "OAuth token response must be a JSON object.",
+                status_code=200,
+            )
         token = payload.get("access_token") or payload.get("token")
         if not token or not isinstance(token, str):
             raise ZendeskAuthError(
@@ -274,7 +309,12 @@ class ZendeskClient:
         expires_in_raw = payload.get("expires_in")
         expires_at_raw = payload.get("expires_at")
         expires_in = 3600
-        if isinstance(expires_in_raw, (int, float)) and expires_in_raw > 0:
+        if (
+            not isinstance(expires_in_raw, bool)
+            and isinstance(expires_in_raw, (int, float))
+            and math.isfinite(expires_in_raw)
+            and expires_in_raw > 0
+        ):
             expires_in = int(expires_in_raw)
         elif isinstance(expires_at_raw, str):
             exp_epoch = _parse_iso_to_epoch(expires_at_raw)
@@ -317,7 +357,8 @@ class ZendeskClient:
     ) -> tuple[dict[str, Any], httpx.Headers]:
         safe_url = self._enforce_same_host(url)
         auth_retried = False
-        for attempt in range(self.max_retries + 1):
+        attempt = 0
+        while attempt <= self.max_retries:
             if limiter is not None:
                 limiter.acquire()
 
@@ -338,6 +379,7 @@ class ZendeskClient:
                 if attempt >= self.max_retries:
                     raise ZendeskAPIError(f"Zendesk transport error on {safe_url}: {exc}") from exc
                 self._sleep(_parse_retry_after(None, attempt))
+                attempt += 1
                 continue
 
             if resp.status_code == 200:
@@ -360,13 +402,20 @@ class ZendeskClient:
                             status_code=200,
                         ) from exc
                     self._sleep(_parse_retry_after(None, attempt))
+                    attempt += 1
                     continue
+                if not isinstance(payload, dict):
+                    raise ZendeskAPIError(
+                        f"Zendesk returned non-object JSON on {safe_url}",
+                        status_code=200,
+                    )
                 return payload, resp.headers
 
             if resp.status_code == 401:
                 if self.auth_mode == "oauth" and not auth_retried:
                     auth_retried = True
                     self._get_oauth_token(force_refresh=True, seen_generation=token_gen)
+                    # Do not consume a retry attempt for a single OAuth token refresh.
                     continue
                 raise ZendeskAuthError(
                     f"Zendesk authentication failed (HTTP 401) on {safe_url}: {resp.text[:300]}",
@@ -386,6 +435,7 @@ class ZendeskClient:
                         status_code=429,
                     )
                 self._sleep(_parse_retry_after(resp.headers.get("Retry-After"), attempt))
+                attempt += 1
                 continue
 
             if resp.status_code >= 500:
@@ -395,6 +445,7 @@ class ZendeskClient:
                         status_code=resp.status_code,
                     )
                 self._sleep(_parse_retry_after(None, attempt))
+                attempt += 1
                 continue
 
             raise ZendeskAPIError(
@@ -498,7 +549,7 @@ class ZendeskClient:
             }
         url: str | None = f"{self.base_url}/api/v2/incremental/tickets/cursor.json?{urlencode(params)}"
         pages = 0
-        seen_cursors: set[str] = set()
+        seen_cursors: set[str] = {after_cursor} if after_cursor else set()
         while url:
             pages += 1
             data, headers = self._request_json(url, limiter=self.limiter_20rpm)
@@ -545,7 +596,7 @@ class ZendeskClient:
             params = {"start_time": str(safe_start_time(start_time, self._wall_clock()))}
         url: str | None = f"{self.base_url}/api/v2/incremental/users/cursor.json?{urlencode(params)}"
         pages = 0
-        seen_cursors: set[str] = set()
+        seen_cursors: set[str] = {after_cursor} if after_cursor else set()
         while url:
             pages += 1
             data, headers = self._request_json(url, limiter=self.limiter_20rpm)
@@ -605,20 +656,21 @@ class ZendeskClient:
             next_url: str | None = None
             if eos or not next_page_str or end_time is None or hit_cap:
                 stop = True
-            elif count == 0 and (end_time >= run_cutoff or end_time <= cur_start or next_page_str in seen_urls):
+            elif end_time >= run_cutoff:
+                # Never follow next_page with start_time within 60s of now (causes StartTimeTooRecent).
                 stop = True
-            elif end_time >= run_cutoff and count < 1000:
+            elif count == 0 and (end_time <= cur_start or next_page_str in seen_urls):
                 stop = True
             elif end_time <= cur_start and count < 1000:
                 stop = True
-            elif (end_time == cur_start and count >= 1000) or next_page_str in seen_urls:
-                # Escape stuck identical-second timestamp (>1,000 events in one Unix second)
+            elif (end_time <= cur_start and count >= 1000) or next_page_str in seen_urls:
+                # Escape stuck/backwards timestamp (>1,000 events in one Unix second)
                 print(
-                    f"[ZendeskPipe] WARNING: >1,000 events at identical epoch {end_time} on "
-                    f"{endpoint_path}; advancing start_time to {end_time + 1}.",
+                    f"[ZendeskPipe] WARNING: >1,000 events at/before epoch {cur_start} (end_time={end_time}) on "
+                    f"{endpoint_path}; advancing start_time to {max(cur_start, end_time) + 1}.",
                     file=sys.stderr,
                 )
-                bumped = end_time + 1
+                bumped = max(cur_start, end_time) + 1
                 if bumped >= run_cutoff:
                     stop = True
                 else:
@@ -694,10 +746,15 @@ class ZendeskClient:
         *,
         start_time: int = 0,
         lookback_seconds: int = 7 * 86400,
+        apply_lookback: bool = True,
         max_pages: int | None = None,
     ) -> Iterator[IncrementalPage]:
-        # start_time filters created_at only; apply 7-day lookback to catch late offered->good edits.
-        effective_start = max(0, int(start_time) - lookback_seconds) if start_time > 0 else 0
+        # start_time filters created_at only; apply 7-day lookback after completed runs
+        # to catch late offered->good edits without livelocking incomplete/budget-stopped runs.
+        if start_time > 0 and apply_lookback:
+            effective_start = max(0, int(start_time) - lookback_seconds)
+        else:
+            effective_start = max(0, int(start_time))
         params = {
             "start_time": str(safe_start_time(effective_start, self._wall_clock())),
             "page[size]": "100",

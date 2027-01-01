@@ -1,6 +1,10 @@
 -- Reopen rate, backlog aging buckets, and LAG()-derived status transitions from ticket_field_history.
 -- Note: Zendesk incremental/ticket_events does not guarantee API previous_value,
 -- so transitions are derived deterministically with SQL LAG().
+-- Dialect portability (this template uses DuckDB syntax):
+--   Postgres:  EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - t.created_at)) / 3600.0
+--   BigQuery:  TIMESTAMP_DIFF(CURRENT_TIMESTAMP(), t.created_at, HOUR) and CAST(COUNT(*) AS STRING)
+--   Snowflake: DATEDIFF('hour', t.created_at, CURRENT_TIMESTAMP())
 
 WITH tickets AS (
     SELECT ticket_id, status, created_at, is_deleted
@@ -22,9 +26,10 @@ backlog AS (
 status_transitions AS (
     SELECT
         ticket_id,
+        event_type,
         LAG(new_value) OVER (
             PARTITION BY ticket_id, field_name
-            ORDER BY created_at ASC, child_event_id ASC
+            ORDER BY created_at ASC, ticket_event_id ASC, child_event_id ASC
         ) AS previous_value,
         new_value,
         created_at
@@ -49,15 +54,18 @@ SELECT
         WHEN age_hours < 720 THEN '04_7-30d'
         ELSE '05_30d+'
     END AS bucket,
-    COUNT(*) AS metric_value,
+    CAST(COUNT(*) AS DOUBLE) AS metric_value,
     NULL AS secondary_value
 FROM backlog
 GROUP BY 1, 2
 UNION ALL
 SELECT
     'status_transitions' AS section,
-    COALESCE(previous_value, '(created)') || ' -> ' || COALESCE(new_value, '(null)') AS bucket,
-    COUNT(*) AS metric_value,
+    COALESCE(
+        previous_value,
+        CASE WHEN event_type = 'Create' THEN '(created)' ELSE '(prior)' END
+    ) || ' -> ' || COALESCE(new_value, '(null)') AS bucket,
+    CAST(COUNT(*) AS DOUBLE) AS metric_value,
     NULL AS secondary_value
 FROM status_transitions
 GROUP BY 1, 2

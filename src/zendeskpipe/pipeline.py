@@ -132,9 +132,9 @@ def run_sync(
         raise LicenseError(
             f"Destination '{config.dest_name}' is not allowed on tier '{entitlements.tier}'."
         )
-    if config.hash_user_pii and not config.pii_salt:
+    if config.hash_user_pii and not config.pii_salt.strip():
         raise ValueError(
-            "--hash-user-pii requires ZENDESKPIPE_PII_SALT environment variable to be set."
+            "--hash-user-pii requires a non-empty ZENDESKPIPE_PII_SALT environment variable."
         )
 
     effective_exclude_comments = config.exclude_comments or config.exclude_free_text
@@ -151,6 +151,18 @@ def run_sync(
         )
 
     state: SyncState = dest.load_state()
+    existing_subdomains = {
+        normalize_subdomain(sk.split("::", 1)[0])
+        for sk in state.sources
+        if normalize_subdomain(sk.split("::", 1)[0])
+    }
+    other_subdomains = sorted(existing_subdomains - {subdomain})
+    if other_subdomains:
+        raise ValueError(
+            f"Destination already contains state for Zendesk subdomain(s) [{', '.join(other_subdomains)}]. "
+            f"Use a separate --output-dir, --s3-uri, --pg-schema, --bq-dataset, or --sf-schema "
+            f"for '{subdomain}' to prevent ticket_id collisions and state clobbering."
+        )
     enforce_and_record_subdomain(state, entitlements, subdomain)
     if config.full_refresh:
         state.reset_source(source_key)
@@ -163,11 +175,17 @@ def run_sync(
             file=sys.stderr,
         )
 
-    default_start_epoch = (
-        max(0, now_epoch - effective_since_days * 86400)
-        if effective_since_days is not None
-        else 0
-    )
+    source_entry = state.source_entry(source_key)
+    persisted_start = source_entry.get("initial_start_epoch")
+    if not config.full_refresh and isinstance(persisted_start, int):
+        default_start_epoch = persisted_start
+    else:
+        default_start_epoch = (
+            max(0, now_epoch - effective_since_days * 86400)
+            if effective_since_days is not None
+            else 0
+        )
+        source_entry["initial_start_epoch"] = default_start_epoch
 
     budget = _BudgetTracker(config.max_runtime_minutes)
     counts: dict[str, int] = {}
@@ -207,9 +225,11 @@ def run_sync(
     t_buf: list[dict[str, Any]] = []
     m_buf: list[dict[str, Any]] = []
     synced_ticket_ids: set[int] = set()
+    tickets_seen_count = 0
     last_t_cursor: str | None = t_cursor
     t_completed = True
     max_tickets = entitlements.max_tickets
+    track_ticket_ids = max_tickets is not None
 
     for page in client.iter_tickets_cursor(
         start_time=t_start,
@@ -218,32 +238,36 @@ def run_sync(
     ):
         for raw_t in page.items:
             raw_tid = parse_int(raw_t.get("id"))
-            is_new_ticket = raw_tid is None or raw_tid not in synced_ticket_ids
-            if max_tickets is not None and is_new_ticket and len(synced_ticket_ids) >= max_tickets:
-                truncated = True
-                t_completed = False
-                print(
-                    f"[ZendeskPipe] Reached '{entitlements.tier}' tier cap ({max_tickets:,} tickets). "
-                    "Child streams will filter strictly to synced ticket IDs and watermarks will stay frozen.",
-                    file=sys.stderr,
-                )
-                break
+            if track_ticket_ids:
+                is_new_ticket = raw_tid is None or raw_tid not in synced_ticket_ids
+                if is_new_ticket and len(synced_ticket_ids) >= (max_tickets or 0):
+                    truncated = True
+                    t_completed = False
+                    print(
+                        f"[ZendeskPipe] Reached '{entitlements.tier}' tier cap ({max_tickets:,} tickets). "
+                        "Child streams will filter strictly to synced ticket IDs and watermarks will stay frozen.",
+                        file=sys.stderr,
+                    )
+                    break
             row = transform_ticket(
                 raw_t,
                 field_catalog,
                 synced_at=synced_at,
                 exclude_free_text=config.exclude_free_text,
+                hash_user_pii=config.hash_user_pii,
             )
             tid = row.get("ticket_id")
             if tid is not None:
-                synced_ticket_ids.add(int(tid))
+                if track_ticket_ids:
+                    synced_ticket_ids.add(int(tid))
+                tickets_seen_count += 1
             t_buf.append(row)
             if len(t_buf) >= CHUNK_SIZE:
                 _flush_buffer(dest, "tickets", t_buf, t_schema, counts)
 
         for raw_ms in page.metric_sets:
-            ms_tid = raw_ms.get("ticket_id")
-            if max_tickets is not None and ms_tid is not None and int(ms_tid) not in synced_ticket_ids:
+            ms_tid = parse_int(raw_ms.get("ticket_id"))
+            if truncated and ms_tid is not None and ms_tid not in synced_ticket_ids:
                 continue
             m_buf.append(transform_metric_set(raw_ms, synced_at=synced_at))
             if len(m_buf) >= CHUNK_SIZE:
@@ -270,7 +294,7 @@ def run_sync(
             "tickets",
             last_t_cursor,
             completed=t_completed,
-            rows_last_run=len(synced_ticket_ids),
+            rows_last_run=len(synced_ticket_ids) if track_ticket_ids else tickets_seen_count,
         )
         dest.save_state(state)
 
@@ -287,7 +311,13 @@ def run_sync(
             effective_since_days=effective_since_days,
         )
 
-    page_caps = _capped_page_limits(entitlements.tier) if max_tickets is not None else {}
+    # Apply child-stream page caps ONLY on Free Sandbox or when truncated by a ticket cap.
+    # Paid Starter/Team/Scale non-truncated runs must never silently cap pages.
+    page_caps = (
+        _capped_page_limits(entitlements.tier)
+        if (entitlements.tier == "free" or truncated)
+        else {}
+    )
 
     # 3. Users (cursor incremental).
     u_state = state.get_stream(source_key, "users")
@@ -298,11 +328,14 @@ def run_sync(
     u_seen = 0
     last_u_cursor: str | None = u_cursor
     u_completed = True
+    u_cap = page_caps.get("users")
+    u_pages = 0
     for page in client.iter_users_cursor(
         start_time=u_start,
         after_cursor=u_cursor,
-        max_pages=page_caps.get("users"),
+        max_pages=u_cap,
     ):
+        u_pages += 1
         for raw_u in page.items:
             u_buf.append(
                 transform_user(
@@ -318,6 +351,8 @@ def run_sync(
                 _flush_buffer(dest, "users", u_buf, u_schema, counts)
         if page.after_cursor:
             last_u_cursor = page.after_cursor
+        if u_cap is not None and u_pages >= u_cap and not page.end_of_stream:
+            u_completed = False
         if budget.exceeded() and not page.is_final:
             partial_runtime = True
             u_completed = False
@@ -357,10 +392,13 @@ def run_sync(
     o_seen = 0
     o_high: int | None = None
     o_completed = True
+    o_cap = page_caps.get("organizations")
+    o_pages = 0
     for page in client.iter_organizations(
         start_time=o_start,
-        max_pages=page_caps.get("organizations"),
+        max_pages=o_cap,
     ):
+        o_pages += 1
         for raw_o in page.items:
             o_buf.append(
                 transform_organization(
@@ -374,6 +412,8 @@ def run_sync(
                 _flush_buffer(dest, "organizations", o_buf, o_schema, counts)
         if page.end_time is not None:
             o_high = max(o_high or 0, page.end_time)
+        if o_cap is not None and o_pages >= o_cap and not page.end_of_stream:
+            o_completed = False
         if budget.exceeded() and not page.is_final:
             partial_runtime = True
             o_completed = False
@@ -414,14 +454,17 @@ def run_sync(
     tme_seen = 0
     tme_high: int | None = None
     tme_completed = True
+    tme_cap = page_caps.get("ticket_metric_events")
+    tme_pages = 0
     try:
         for page in client.iter_ticket_metric_events(
             start_time=tme_start,
-            max_pages=page_caps.get("ticket_metric_events"),
+            max_pages=tme_cap,
         ):
+            tme_pages += 1
             for raw_ev in page.items:
                 row = transform_ticket_metric_event(raw_ev, synced_at=synced_at)
-                if max_tickets is not None and row.get("ticket_id") not in synced_ticket_ids:
+                if truncated and row.get("ticket_id") not in synced_ticket_ids:
                     continue
                 tme_buf.append(row)
                 tme_seen += 1
@@ -429,6 +472,8 @@ def run_sync(
                     _flush_buffer(dest, "ticket_metric_events", tme_buf, tme_schema, counts)
             if page.end_time is not None:
                 tme_high = max(tme_high or 0, page.end_time)
+            if tme_cap is not None and tme_pages >= tme_cap and not page.end_of_stream:
+                tme_completed = False
             if budget.exceeded() and not page.is_final:
                 partial_runtime = True
                 tme_completed = False
@@ -447,9 +492,11 @@ def run_sync(
             dest.save_state(state)
     except ZendeskForbiddenError as exc:
         skipped["ticket_metric_events"] = f"HTTP 403 (plan/scope gated): {str(exc)[:120]}"
+        _ensure_empty_table(dest, "ticket_metric_events", tme_schema)
     except ZendeskAPIError as exc:
         if exc.status_code == 404:
             skipped["ticket_metric_events"] = "HTTP 404 (unavailable on plan)"
+            _ensure_empty_table(dest, "ticket_metric_events", tme_schema)
         else:
             raise
 
@@ -477,15 +524,18 @@ def run_sync(
     te_seen = 0
     te_high: int | None = None
     te_completed = True
+    te_cap = page_caps.get("ticket_events")
+    te_pages = 0
     for page in client.iter_ticket_events(
         start_time=te_start,
         include_comments=not effective_exclude_comments,
         support_type_scope=config.support_type_scope,
-        max_pages=page_caps.get("ticket_events"),
+        max_pages=te_cap,
     ):
+        te_pages += 1
         for raw_te in page.items:
-            raw_tid = raw_te.get("ticket_id")
-            if max_tickets is not None and raw_tid is not None and int(raw_tid) not in synced_ticket_ids:
+            raw_tid = parse_int(raw_te.get("ticket_id"))
+            if truncated and raw_tid is not None and raw_tid not in synced_ticket_ids:
                 continue
             h_rows, c_rows = transform_ticket_event(
                 raw_te,
@@ -493,6 +543,7 @@ def run_sync(
                 synced_at=synced_at,
                 include_comments=not effective_exclude_comments,
                 exclude_free_text=config.exclude_free_text,
+                hash_user_pii=config.hash_user_pii,
             )
             hist_buf.extend(h_rows)
             cmt_buf.extend(c_rows)
@@ -503,6 +554,8 @@ def run_sync(
                 _flush_buffer(dest, "ticket_comments", cmt_buf, cmt_schema, counts)
         if page.end_time is not None:
             te_high = max(te_high or 0, page.end_time)
+        if te_cap is not None and te_pages >= te_cap and not page.end_of_stream:
+            te_completed = False
         if budget.exceeded() and not page.is_final:
             partial_runtime = True
             te_completed = False
@@ -546,18 +599,23 @@ def run_sync(
     sr_seen = 0
     sr_high: int | None = None
     sr_completed = True
+    sr_cap = page_caps.get("satisfaction_ratings")
+    sr_apply_lookback = bool(sr_state.get("completed", True))
+    sr_pages = 0
     try:
         for page in client.iter_satisfaction_ratings(
             start_time=sr_start,
-            max_pages=page_caps.get("satisfaction_ratings"),
+            apply_lookback=sr_apply_lookback,
+            max_pages=sr_cap,
         ):
+            sr_pages += 1
             for raw_sr in page.items:
                 row = transform_satisfaction_rating(
                     raw_sr,
                     synced_at=synced_at,
                     exclude_free_text=config.exclude_free_text,
                 )
-                if max_tickets is not None and row.get("ticket_id") not in synced_ticket_ids:
+                if truncated and row.get("ticket_id") not in synced_ticket_ids:
                     continue
                 sr_buf.append(row)
                 sr_seen += 1
@@ -565,6 +623,8 @@ def run_sync(
                     _flush_buffer(dest, "satisfaction_ratings", sr_buf, sr_schema, counts)
             if page.end_time is not None:
                 sr_high = max(sr_high or 0, page.end_time)
+            if sr_cap is not None and sr_pages >= sr_cap and not page.end_of_stream:
+                sr_completed = False
             if budget.exceeded() and not page.is_final:
                 partial_runtime = True
                 sr_completed = False
@@ -584,11 +644,17 @@ def run_sync(
             dest.save_state(state)
     except ZendeskForbiddenError as exc:
         skipped["satisfaction_ratings"] = f"HTTP 403 (plan/scope gated): {str(exc)[:120]}"
+        _ensure_empty_table(dest, "satisfaction_ratings", sr_schema)
     except ZendeskAPIError as exc:
         if exc.status_code == 404:
             skipped["satisfaction_ratings"] = "HTTP 404 (unavailable on plan)"
+            _ensure_empty_table(dest, "satisfaction_ratings", sr_schema)
         else:
             raise
+
+    # Clear initial_start_epoch once the full sync finishes without partial/truncated exit.
+    if not partial_runtime and not truncated:
+        source_entry.pop("initial_start_epoch", None)
 
     # Persist final state (including field_column_map & licensed_subdomains).
     dest.save_state(state)

@@ -1,14 +1,16 @@
 -- CSAT % (good / (good + bad)) and response rate by group and organization.
+-- Excludes soft-deleted tickets and excludes 'unoffered' rows from total_surveys/response_rate_pct.
 -- Works cleanly on 0-row satisfaction_ratings Parquet output (returns 0 rows).
+-- Note: filename retained for backwards compatibility; groups by group_name and org_name.
 
 WITH ratings AS (
     SELECT *
     FROM read_parquet('./out/satisfaction_ratings/**/*.parquet', union_by_name = true)
+    WHERE score IN ('good', 'bad', 'offered')
 ),
-tickets AS (
-    SELECT ticket_id, group_id, organization_id
+all_tickets AS (
+    SELECT ticket_id, group_id, organization_id, is_deleted
     FROM read_parquet('./out/tickets/**/*.parquet', union_by_name = true)
-    WHERE NOT COALESCE(is_deleted, FALSE)
 ),
 groups AS (
     SELECT group_id, name AS group_name
@@ -36,8 +38,9 @@ SELECT
         2
     ) AS response_rate_pct
 FROM ratings r
-LEFT JOIN tickets t ON t.ticket_id = r.ticket_id
+LEFT JOIN all_tickets t ON t.ticket_id = r.ticket_id
 LEFT JOIN groups g ON g.group_id = COALESCE(r.group_id, t.group_id)
 LEFT JOIN orgs o ON o.organization_id = t.organization_id
+WHERE NOT COALESCE(t.is_deleted, FALSE)
 GROUP BY 1, 2
 ORDER BY total_surveys DESC;

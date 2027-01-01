@@ -78,6 +78,8 @@ docker run --rm --user "$(id -u):$(id -g)" \
 | `bigquery` | `BQ_PROJECT`, `GOOGLE_APPLICATION_CREDENTIALS` (optional `BQ_DATASET`, `BQ_LOCATION`) | 25K-row Parquet staging `MERGE`. |
 | `snowflake` | `SNOWFLAKE_ACCOUNT`, `SNOWFLAKE_USER`, `SNOWFLAKE_DATABASE`, `SNOWFLAKE_WAREHOUSE`, plus `SNOWFLAKE_PRIVATE_KEY_PATH` (or `SNOWFLAKE_PASSWORD`) | 25K-row Parquet `PUT`/`COPY` + `MERGE` with UTC session. |
 
+> **Multi-subdomain note (Team / Scale):** Zendesk ticket IDs start at `1` in every account. Use a separate `--output-dir`, `--s3-prefix`, `--pg-schema`, `--bq-dataset`, or `--sf-schema` per subdomain. ZendeskPipe refuses to mix two subdomains into the same destination state to prevent overwrites.
+
 ## CLI Commands
 | Command | Purpose |
 |---|---|

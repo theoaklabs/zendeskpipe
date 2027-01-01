@@ -28,7 +28,7 @@ STATE_FILENAME = "_zendeskpipe_state.json"
 
 
 def atomic_write_parquet(target_path: Path, table: pa.Table) -> None:
-    """Atomically write Snappy Parquet with 0o644 permissions for Docker host access."""
+    """Atomically write Snappy Parquet with fsync and 0o644 permissions for Docker host access."""
     target_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         prefix=".zp_pq_", suffix=".tmp", dir=str(target_path.parent)
@@ -36,6 +36,8 @@ def atomic_write_parquet(target_path: Path, table: pa.Table) -> None:
     os.close(fd)
     try:
         pq.write_table(table, tmp_name, compression="snappy")
+        with open(tmp_name, "rb+") as fh:
+            os.fsync(fh.fileno())
         os.chmod(
             tmp_name,
             stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH,
@@ -67,8 +69,13 @@ class ParquetDestination:
             return SyncState()
         try:
             return SyncState.from_dict(json.loads(self.state_path.read_text(encoding="utf-8")))
-        except (OSError, json.JSONDecodeError):
+        except FileNotFoundError:
             return SyncState()
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(
+                f"Failed to read state file '{self.state_path}': {exc}. "
+                "Inspect/restore the file or explicitly remove it before running --full-refresh."
+            ) from exc
 
     def save_state(self, state: SyncState) -> None:
         atomic_write_json(self.state_path, state.to_dict())
@@ -113,16 +120,137 @@ class ParquetDestination:
             return
         pk = TABLE_PRIMARY_KEYS[table_name]
         base_schema = self._schemas.get(table_name)
+        is_partitioned = self.partition_by_month and table_name in PARTITIONED_TABLES
 
+        # Clean up any legacy unpartitioned root stub when writing partitioned output.
+        if is_partitioned and any(pkey for pkey in table_dirty):
+            root_stub = self._target_file(table_name, "")
+            if root_stub.exists():
+                try:
+                    root_stub.unlink()
+                except OSError:
+                    pass
+
+        # Load staged rows per partition first so fallback/scrubbed rows can be routed back
+        # to existing partitions (preventing cross-partition PK duplicates).
+        incoming_by_part: dict[str, list[dict[str, Any]]] = {}
+        unified = base_schema
         for pkey, stage_files in sorted(table_dirty.items()):
+            rows_part: list[dict[str, Any]] = []
+            for sf in stage_files:
+                chunk_tbl = pq.read_table(sf)
+                unified = (
+                    unify_arrow_schemas(unified, chunk_tbl.schema)
+                    if unified is not None
+                    else chunk_tbl.schema
+                )
+                rows_part.extend(chunk_tbl.to_pylist())
+                try:
+                    sf.unlink()
+                except OSError:
+                    pass
+            if rows_part:
+                incoming_by_part[pkey] = rows_part
+
+        if not incoming_by_part:
+            return
+
+        # Cross-partition relocation for rows missing created_at (or scrubbed tickets).
+        if is_partitioned:
+            fallback_pks: dict[Any, str] = {}
+            for pkey, part_rows in incoming_by_part.items():
+                for row in part_rows:
+                    if row.get(pk) is None:
+                        continue
+                    needs_scan = (
+                        (table_name == "tickets" and (bool(row.get("is_scrubbed")) or row.get("created_at") is None))
+                        or (table_name != "tickets" and row.get("created_at") is None)
+                        or pkey == "year=unknown/month=unknown"
+                    )
+                    if needs_scan:
+                        fallback_pks[row[pk]] = pkey
+
+            if fallback_pks:
+                # 1. Relocate fallback rows when the same PK also arrived in another partition this run.
+                incoming_pk_home: dict[Any, str] = {}
+                for pkey, part_rows in sorted(incoming_by_part.items()):
+                    if pkey == "year=unknown/month=unknown":
+                        continue
+                    for r in part_rows:
+                        rk = r.get(pk)
+                        if rk is None:
+                            continue
+                        if rk in fallback_pks and fallback_pks[rk] == pkey:
+                            continue
+                        if table_name == "tickets" and bool(r.get("is_scrubbed")):
+                            continue
+                        incoming_pk_home.setdefault(rk, pkey)
+
+                for k, home_pkey in incoming_pk_home.items():
+                    if k not in fallback_pks or fallback_pks[k] == home_pkey:
+                        continue
+                    src_pkey = fallback_pks.pop(k)
+                    src_rows = incoming_by_part.get(src_pkey, [])
+                    kept_src: list[dict[str, Any]] = []
+                    relocated: list[dict[str, Any]] = []
+                    for r in src_rows:
+                        if r.get(pk) == k:
+                            relocated.append(r)
+                        else:
+                            kept_src.append(r)
+                    if kept_src:
+                        incoming_by_part[src_pkey] = kept_src
+                    else:
+                        incoming_by_part.pop(src_pkey, None)
+                    if relocated:
+                        incoming_by_part.setdefault(home_pkey, []).extend(relocated)
+
+            if fallback_pks:
+                table_dir = self.output_dir / table_name
+                if table_dir.exists():
+                    for pq_file in sorted(table_dir.rglob("part-00000.parquet")):
+                        rel_parts = pq_file.relative_to(table_dir).parts
+                        if len(rel_parts) < 3:
+                            continue
+                        existing_pkey = "/".join(rel_parts[:-1])
+                        try:
+                            pk_tbl = pq.read_table(pq_file, columns=[pk])
+                        except Exception:
+                            continue
+                        found = {
+                            k
+                            for k in (set(pk_tbl.column(pk).to_pylist()) & set(fallback_pks.keys()))
+                            if fallback_pks[k] != existing_pkey
+                        }
+                        if not found:
+                            continue
+                        # Move matching fallback rows into the partition that already holds the PK.
+                        relocated_disk: list[dict[str, Any]] = []
+                        for k in list(found):
+                            src_pkey = fallback_pks.pop(k)
+                            src_rows = incoming_by_part.get(src_pkey, [])
+                            kept_src = []
+                            for r in src_rows:
+                                if r.get(pk) == k:
+                                    relocated_disk.append(r)
+                                else:
+                                    kept_src.append(r)
+                            if kept_src:
+                                incoming_by_part[src_pkey] = kept_src
+                            else:
+                                incoming_by_part.pop(src_pkey, None)
+                        if relocated_disk:
+                            incoming_by_part.setdefault(existing_pkey, []).extend(relocated_disk)
+
+        for pkey, part_rows in sorted(incoming_by_part.items()):
             target = self._target_file(table_name, pkey)
             existing_rows: list[dict[str, Any]] = []
-            unified = base_schema
+            part_unified = unified
             if target.exists():
                 existing_tbl = pq.read_table(target)
-                unified = (
-                    unify_arrow_schemas(existing_tbl.schema, unified)
-                    if unified is not None
+                part_unified = (
+                    unify_arrow_schemas(existing_tbl.schema, part_unified)
+                    if part_unified is not None
                     else existing_tbl.schema
                 )
                 existing_rows = existing_tbl.to_pylist()
@@ -133,38 +261,27 @@ class ParquetDestination:
                 if k is not None:
                     merged_by_pk[k] = row
 
-            for sf in stage_files:
-                chunk_tbl = pq.read_table(sf)
-                unified = (
-                    unify_arrow_schemas(unified, chunk_tbl.schema)
-                    if unified is not None
-                    else chunk_tbl.schema
-                )
-                for row in chunk_tbl.to_pylist():
-                    k = row.get(pk)
-                    if k is None:
-                        continue
-                    prev = merged_by_pk.get(k)
-                    if prev is not None and table_name == "tickets":
-                        merged_by_pk[k] = merge_ticket_row(prev, row)
-                    else:
-                        merged_by_pk[k] = row
-                try:
-                    sf.unlink()
-                except OSError:
-                    pass
+            for row in part_rows:
+                k = row.get(pk)
+                if k is None:
+                    continue
+                prev = merged_by_pk.get(k)
+                if prev is not None and table_name == "tickets":
+                    merged_by_pk[k] = merge_ticket_row(prev, row)
+                else:
+                    merged_by_pk[k] = row
 
-            if not merged_by_pk or unified is None:
+            if not merged_by_pk or part_unified is None:
                 continue
 
             ordered_rows = [
                 {
                     f.name: align_row_value(row.get(f.name), f.type)
-                    for f in unified
+                    for f in part_unified
                 }
                 for _, row in sorted(merged_by_pk.items(), key=lambda kv: str(kv[0]))
             ]
-            final_tbl = rows_to_typed_table(ordered_rows, unified)
+            final_tbl = rows_to_typed_table(ordered_rows, part_unified)
             atomic_write_parquet(target, final_tbl)
 
     def ensure_empty_table(self, table_name: str, schema: pa.Schema) -> None:
@@ -173,7 +290,12 @@ class ParquetDestination:
         if table_dir.exists() and any(table_dir.rglob("*.parquet")):
             return
         empty_tbl = rows_to_typed_table([], schema)
-        atomic_write_parquet(self._target_file(table_name, ""), empty_tbl)
+        part_key = (
+            "year=unknown/month=unknown"
+            if (self.partition_by_month and table_name in PARTITIONED_TABLES)
+            else ""
+        )
+        atomic_write_parquet(self._target_file(table_name, part_key), empty_tbl)
 
     def close(self) -> None:
         shutil.rmtree(self._stage_root, ignore_errors=True)

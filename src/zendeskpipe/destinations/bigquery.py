@@ -7,6 +7,7 @@ import os
 import re
 import tempfile
 import uuid
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pyarrow as pa
@@ -16,12 +17,14 @@ from zendeskpipe.destinations.base import (
     SCRUBBED_OVERWRITE_COLS,
     dedupe_rows,
     rows_to_typed_table,
+    unify_arrow_schemas,
 )
 from zendeskpipe.state import SyncState
 from zendeskpipe.transform import TABLE_PRIMARY_KEYS
 
 STATE_TABLE = "_zendeskpipe_state"
 BQ_IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,127}$")
+BQ_PROJECT_RE = re.compile(r"^(?:[a-zA-Z0-9.-]+:)?[a-zA-Z0-9_-]{1,128}$")
 BQ_REF_PART_RE = re.compile(r"^[a-zA-Z0-9_-]{1,128}$")
 
 
@@ -31,9 +34,27 @@ def _check_bq_ident(name: str) -> str:
     return name
 
 
+def _check_bq_project(project: str) -> str:
+    if not project or not BQ_PROJECT_RE.match(project):
+        raise ValueError(f"Unsafe BigQuery project ID: '{project}'")
+    return project
+
+
 def _check_bq_ref(ref: str) -> str:
     parts = ref.split(".")
-    if not parts or not all(BQ_REF_PART_RE.match(p) for p in parts):
+    if len(parts) < 2:
+        raise ValueError(f"Unsafe BigQuery table reference: '{ref}'")
+    # Allow optional domain-scoped project prefix (e.g., example.com:my-proj.dataset.table).
+    if len(parts) == 3:
+        _check_bq_project(parts[0])
+        rest = parts[1:]
+    elif len(parts) > 3 and ":" in parts[-3]:
+        proj = ".".join(parts[:-2])
+        _check_bq_project(proj)
+        rest = parts[-2:]
+    else:
+        rest = parts
+    if not all(BQ_REF_PART_RE.match(p) for p in rest):
         raise ValueError(f"Unsafe BigQuery table reference: '{ref}'")
     return ref
 
@@ -58,35 +79,64 @@ def build_bq_merge_sql(
     table_name: str,
     col_names: list[str],
     pk: str,
+    target_types: dict[str, str] | None = None,
 ) -> str:
-    """Build deterministic BigQuery MERGE using _zp_seq QUALIFY dedupe & idempotent scrub guard."""
+    """Build deterministic BigQuery MERGE preserving non-scrubbed ticket data across chunks."""
     _check_bq_ref(target_ref)
     _check_bq_ref(staging_ref)
     _check_bq_ident(pk)
     safe_cols = [_check_bq_ident(c) for c in col_names]
+    tgt_map = {k.lower(): v.upper() for k, v in (target_types or {}).items()}
+
+    def _cast_expr(col: str, expr: str) -> str:
+        t = tgt_map.get(col.lower())
+        if t:
+            return f"SAFE_CAST({expr} AS {t})"
+        return expr
+
     update_clauses: list[str] = []
     for c in safe_cols:
         if c == pk:
             continue
+        s_expr = _cast_expr(c, f"S.`{c}`")
         if table_name == "tickets" and c == "deleted_detected_at":
             update_clauses.append(
-                f"T.`{c}` = COALESCE(T.`{c}`, S.`{c}`)"
+                f"T.`{c}` = COALESCE(T.`{c}`, {s_expr})"
             )
         elif table_name == "tickets" and c not in SCRUBBED_OVERWRITE_COLS:
             update_clauses.append(
-                f"T.`{c}` = CASE WHEN S.`is_scrubbed` THEN T.`{c}` ELSE S.`{c}` END"
+                f"T.`{c}` = CASE WHEN S.`is_scrubbed` THEN T.`{c}` ELSE {s_expr} END"
             )
         else:
-            update_clauses.append(f"T.`{c}` = S.`{c}`")
+            update_clauses.append(f"T.`{c}` = {s_expr}")
 
-    cols_sql = ", ".join(f"`{c}`" for c in col_names)
-    vals_sql = ", ".join(f"S.`{c}`" for c in col_names)
+    if table_name == "tickets":
+        agg_exprs: list[str] = [f"`{pk}`"]
+        for c in safe_cols:
+            if c == pk:
+                continue
+            if c == "deleted_detected_at":
+                agg_exprs.append(f"MIN(`{c}`) AS `{c}`")
+            elif c in SCRUBBED_OVERWRITE_COLS:
+                agg_exprs.append(
+                    f"ARRAY_AGG(`{c}` ORDER BY `_zp_seq` DESC LIMIT 1)[OFFSET(0)] AS `{c}`"
+                )
+            else:
+                agg_exprs.append(
+                    f"ARRAY_AGG(`{c}` IGNORE NULLS ORDER BY CASE WHEN `is_scrubbed` THEN 0 ELSE 1 END DESC, `_zp_seq` DESC LIMIT 1)[SAFE_OFFSET(0)] AS `{c}`"
+                )
+        using_sql = f"SELECT {', '.join(agg_exprs)} FROM `{staging_ref}` GROUP BY `{pk}`"
+    else:
+        using_sql = (
+            f"SELECT * EXCEPT(`_zp_seq`) FROM `{staging_ref}` "
+            f"QUALIFY ROW_NUMBER() OVER (PARTITION BY `{pk}` ORDER BY `_zp_seq` DESC) = 1"
+        )
+
+    cols_sql = ", ".join(f"`{c}`" for c in safe_cols)
+    vals_sql = ", ".join(_cast_expr(c, f"S.`{c}`") for c in safe_cols)
     return (
         f"MERGE `{target_ref}` T "
-        f"USING ("
-        f"SELECT * EXCEPT(`_zp_seq`) FROM `{staging_ref}` "
-        f"QUALIFY ROW_NUMBER() OVER (PARTITION BY `{pk}` ORDER BY `_zp_seq` DESC) = 1"
-        f") S "
+        f"USING ({using_sql}) S "
         f"ON T.`{pk}` = S.`{pk}` "
         f"WHEN MATCHED THEN UPDATE SET {', '.join(update_clauses)} "
         f"WHEN NOT MATCHED THEN INSERT ({cols_sql}) VALUES ({vals_sql})"
@@ -107,17 +157,18 @@ class BigQueryDestination:
         from google.cloud import bigquery  # type: ignore[import-untyped]
 
         self._bq = bigquery
-        self.project = project
-        self.dataset = dataset
+        self.project = _check_bq_project(project)
+        self.dataset = _check_bq_ident(dataset)
         self.location = location
-        self.client = client if client is not None else bigquery.Client(project=project, location=location)
+        self.client = client if client is not None else bigquery.Client(project=self.project, location=location)
         self._ensure_dataset()
         self._staging_tables: dict[str, str] = {}
         self._schemas: dict[str, pa.Schema] = {}
+        self._target_types: dict[str, dict[str, str]] = {}
         self._seq = 0
 
     def _table_ref(self, table_name: str) -> str:
-        return f"{self.project}.{self.dataset}.{table_name}"
+        return _check_bq_ref(f"{self.project}.{self.dataset}.{_check_bq_ident(table_name)}")
 
     def _ensure_dataset(self) -> None:
         ds_ref = f"{self.project}.{self.dataset}"
@@ -167,11 +218,18 @@ class BigQueryDestination:
         ref = self._table_ref(table_name)
         bq_fields = [self._bq.SchemaField(f.name, _arrow_to_bq_type(f.type)) for f in schema]
         table = self.client.create_table(self._bq.Table(ref, schema=bq_fields), exists_ok=True)
-        existing = {sf.name for sf in (table.schema or [])}
-        additions = [sf for sf in bq_fields if sf.name not in existing]
+        existing_lower = {sf.name.lower() for sf in (table.schema or [])}
+        additions = [sf for sf in bq_fields if sf.name.lower() not in existing_lower]
         if additions:
             table.schema = list(table.schema or []) + additions
             self.client.update_table(table, ["schema"])
+        self._target_types[table_name] = {
+            sf.name.lower(): str(sf.field_type).upper() for sf in (table.schema or bq_fields)
+        }
+
+    def ensure_empty_table(self, table_name: str, schema: pa.Schema) -> None:
+        """Ensure an empty typed BigQuery table exists when a stream completes with no rows."""
+        self._ensure_target_schema(table_name, schema)
 
     def write_chunk(self, table_name: str, rows: list[dict[str, Any]], schema: pa.Schema) -> None:
         if not rows:
@@ -181,12 +239,22 @@ class BigQueryDestination:
             return
 
         self._ensure_target_schema(table_name, schema)
-        self._schemas[table_name] = schema
+        if table_name in self._schemas:
+            self._schemas[table_name] = unify_arrow_schemas(self._schemas[table_name], schema)
+        else:
+            self._schemas[table_name] = schema
 
         staging_ref = self._staging_tables.get(table_name)
         if staging_ref is None:
             staging_ref = self._table_ref(f"__stg_{table_name}_{uuid.uuid4().hex[:8]}")
             self._staging_tables[table_name] = staging_ref
+            # Set 24h expiration so SIGKILLed runs do not leak staging tables indefinitely.
+            try:
+                stg_tbl = self._bq.Table(staging_ref)
+                stg_tbl.expires = datetime.now(timezone.utc) + timedelta(hours=24)
+                self.client.create_table(stg_tbl, exists_ok=True)
+            except Exception:
+                pass
 
         seq_vals = list(range(self._seq + 1, self._seq + 1 + len(deduped)))
         self._seq += len(deduped)
@@ -212,12 +280,15 @@ class BigQueryDestination:
     def flush_stream(self, table_name: str) -> None:
         staging_ref = self._staging_tables.pop(table_name, None)
         schema = self._schemas.pop(table_name, None)
+        target_types = self._target_types.pop(table_name, None)
         if not staging_ref or schema is None:
             return
         target_ref = self._table_ref(table_name)
         pk = TABLE_PRIMARY_KEYS[table_name]
         col_names = [f.name for f in schema]
-        merge_sql = build_bq_merge_sql(target_ref, staging_ref, table_name, col_names, pk)
+        merge_sql = build_bq_merge_sql(
+            target_ref, staging_ref, table_name, col_names, pk, target_types=target_types
+        )
         try:
             self.client.query(merge_sql).result()
         finally:

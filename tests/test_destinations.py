@@ -70,14 +70,14 @@ def test_s3_parquet_destination_with_local_fs_mock(tmp_path: Path):
 def test_sql_merge_generators_have_qualify_and_idempotent_scrub_guard():
     cols = ["ticket_id", "subject", "status", "is_deleted", "is_scrubbed", "deleted_detected_at", "updated_at", "synced_at"]
     bq_sql = build_bq_merge_sql("p.d.tickets", "p.d.__stg_tickets_1", "tickets", cols, "ticket_id")
-    assert "QUALIFY ROW_NUMBER() OVER (PARTITION BY `ticket_id` ORDER BY `_zp_seq` DESC) = 1" in bq_sql
-    assert "SELECT * EXCEPT(`_zp_seq`)" in bq_sql
+    assert "GROUP BY `ticket_id`" in bq_sql
+    assert "ARRAY_AGG(`subject` IGNORE NULLS" in bq_sql
     assert "CASE WHEN S.`is_scrubbed` THEN T.`subject` ELSE S.`subject` END" in bq_sql
     assert "COALESCE(T.`deleted_detected_at`, S.`deleted_detected_at`)" in bq_sql
 
     sf_sql = build_sf_merge_sql("DB.SC.TICKETS", "ZP_STG_TICKETS_1", "tickets", cols, "ticket_id")
-    assert 'QUALIFY ROW_NUMBER() OVER (PARTITION BY "TICKET_ID" ORDER BY "_ZP_SEQ" DESC) = 1' in sf_sql
-    assert 'EXCLUDE ("_ZP_SEQ")' in sf_sql
+    assert 'GROUP BY "TICKET_ID"' in sf_sql
+    assert 'MAX_BY("SUBJECT"' in sf_sql
     assert 'CASE WHEN S."IS_SCRUBBED" THEN T."SUBJECT" ELSE S."SUBJECT" END' in sf_sql
 
     pg_sql = build_pg_upsert_sql("zendesk", "tickets", "tmp_zp_tickets", cols, "ticket_id").as_string(None)
@@ -105,4 +105,4 @@ def test_snowflake_destination_utc_put_copy_options():
     assert any("AUTO_COMPRESS=FALSE" in q for q in executed)
     assert any("USE_LOGICAL_TYPE=TRUE" in q for q in executed)
     assert any("MATCH_BY_COLUMN_NAME=CASE_INSENSITIVE" in q for q in executed)
-    assert any("QUALIFY ROW_NUMBER()" in q for q in executed)
+    assert any('GROUP BY "TICKET_ID"' in q for q in executed)
