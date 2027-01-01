@@ -298,9 +298,12 @@ class FieldCatalog:
                 "custom_status",
                 "organization",
             }
-            col_name = pinned_map.get(fid_key) or make_cf_column_name(title, fid)
-            if not SAFE_CF_COL_RE.match(col_name):
-                col_name = make_cf_column_name(title, fid)
+            raw_pinned = pinned_map.get(fid_key)
+            col_name = (
+                raw_pinned
+                if (isinstance(raw_pinned, str) and SAFE_CF_COL_RE.match(raw_pinned))
+                else make_cf_column_name(title, fid)
+            )
             pinned_map[fid_key] = col_name
 
             opt_map: dict[str, str] = {}

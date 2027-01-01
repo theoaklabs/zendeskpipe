@@ -289,11 +289,7 @@ def run_sync(
         if (can_reuse_persisted and has_persisted_since_int)
         else effective_since_days
     )
-    effective_state_tier = (
-        persisted_tier
-        if (entitlements.tier == "free" and persisted_tier and persisted_tier != "free")
-        else entitlements.tier
-    )
+    effective_state_tier = persisted_tier if is_free_over_paid else entitlements.tier
 
     def _mark_sync_in_progress() -> None:
         if not truncated:

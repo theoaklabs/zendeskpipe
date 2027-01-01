@@ -333,14 +333,17 @@ class BigQueryDestination:
                 pass
 
     def close(self) -> None:
-        for ref in list(self._staging_tables.values()):
-            try:
-                self.client.delete_table(ref, not_found_ok=True)
-            except Exception:
-                pass
-        self._staging_tables.clear()
-        if getattr(self, "_owns_client", False) and callable(getattr(self.client, "close", None)):
-            try:
-                self.client.close()
-            except Exception:
-                pass
+        try:
+            for ref in list(self._staging_tables.values()):
+                try:
+                    self.client.delete_table(ref, not_found_ok=True)
+                except Exception:
+                    pass
+        finally:
+            self._staging_tables.clear()
+            if getattr(self, "_owns_client", False) and callable(getattr(self.client, "close", None)):
+                self._owns_client = False
+                try:
+                    self.client.close()
+                except Exception:
+                    pass

@@ -223,7 +223,7 @@ class ZendeskClient:
     def _enforce_same_host(self, url: str) -> str:
         """Guarantee every outbound call stays strictly on https://{subdomain}.zendesk.com."""
         if url.startswith("/"):
-            return f"{self.base_url}{url}"
+            return f"{self.base_url}{url.split('#', 1)[0]}"
         parsed = urlparse(url)
         host = (parsed.hostname or "").lower()
         try:
@@ -247,6 +247,11 @@ class ZendeskClient:
                 f"Blocked outbound request to unexpected host '{host}' "
                 f"(expected '{self.expected_host}')."
             )
+        if port == 443 or parsed.fragment:
+            rebuilt = f"{self.base_url}{parsed.path}"
+            if parsed.query:
+                rebuilt = f"{rebuilt}?{parsed.query}"
+            return rebuilt
         return url
 
     def _fetch_oauth_token_locked(self) -> str:
@@ -445,7 +450,7 @@ class ZendeskClient:
                         f"Zendesk server error (HTTP {resp.status_code}) on {safe_url}: {resp.text[:300]}",
                         status_code=resp.status_code,
                     )
-                self._sleep(_parse_retry_after(None, attempt))
+                self._sleep(_parse_retry_after(resp.headers.get("Retry-After"), attempt))
                 attempt += 1
                 continue
 
@@ -461,7 +466,7 @@ class ZendeskClient:
     # ------------------------------------------------------------------
 
     def _iter_cursor_list(self, initial_url: str, list_key: str) -> list[dict[str, Any]]:
-        url: str | None = initial_url
+        url: str | None = self._enforce_same_host(initial_url)
         out: list[dict[str, Any]] = []
         seen: set[str] = set()
         while url and url not in seen:
@@ -475,7 +480,7 @@ class ZendeskClient:
             if not meta.get("has_more"):
                 break
             next_link = links.get("next")
-            url = str(next_link) if next_link else None
+            url = self._enforce_same_host(next_link) if (isinstance(next_link, str) and next_link) else None
         return out
 
     def fetch_ticket_fields(self) -> list[dict[str, Any]]:
@@ -657,7 +662,11 @@ class ZendeskClient:
                     end_time = _parse_iso_to_epoch(raw_end_time)
             eos = data.get("end_of_stream") is True
             next_page = data.get("next_page")
-            next_page_str = str(next_page) if isinstance(next_page, str) and next_page else None
+            next_page_str = (
+                self._enforce_same_host(next_page)
+                if (not eos and isinstance(next_page, str) and next_page)
+                else None
+            )
             hit_cap = max_pages is not None and pages >= max_pages
 
             stop = False
@@ -787,7 +796,8 @@ class ZendeskClient:
             meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
             links = data.get("links") if isinstance(data.get("links"), dict) else {}
             has_more = bool(meta.get("has_more"))
-            raw_next = str(links["next"]) if (has_more and links.get("next")) else None
+            raw_next_val = links.get("next")
+            raw_next = raw_next_val if (has_more and isinstance(raw_next_val, str) and raw_next_val) else None
             next_page_link = self._enforce_same_host(raw_next) if raw_next else None
             hit_cap = max_pages is not None and pages >= max_pages
             is_final = (not has_more) or (not next_page_link) or (next_page_link in seen) or hit_cap

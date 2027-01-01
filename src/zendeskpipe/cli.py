@@ -26,10 +26,15 @@ def _redact_secrets(message: str, extra_secrets: list[str | None] | None = None)
     """Strip DSN passwords, password= key/value pairs, and configured secret values from error text."""
     text = str(message)
     # Redact URI userinfo passwords including unencoded '@' inside password (match up to last '@' before host).
-    text = re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:@/\s]+:)([^/\s]+)(@)", r"\1***\3", text)
-    # Redact key=value password patterns including single- or double-quoted libpq values (with escapes/newlines/unterminated tail).
+    if "://" in text:
+        text = re.sub(
+            r"(?<![a-zA-Z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]*://[^:@/\s]+:)([^/\s]+)(@)",
+            r"\1***\3",
+            text,
+        )
+    # Redact key=value password patterns (quoted, doubled-quote, escaped outer quote, multiline, unterminated tail).
     text = re.sub(
-        r"""(?is)(password\s*=\s*)(?:'(?:\\.|[^'\\])*\\?(?:'|\Z)|"(?:\\.|[^"\\])*\\?(?:"|\Z)|[^\s&;"']+)""",
+        r"""(?is)(password\s*=\s*)(?:'(?:''|\\.|[^'\\])*\\?(?:'|\Z)|"(?:""|\\.|[^"\\])*\\?(?:"|\Z)|\\'(?:\\[^']|[^'\\])*\\?(?:\\'|\Z)|\\"(?:\\[^"]|[^"\\])*\\?(?:\\"|\Z)|[^\s&;"']+)""",
         r"\1***",
         text,
     )

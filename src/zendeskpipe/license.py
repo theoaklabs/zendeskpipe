@@ -90,7 +90,7 @@ def validate_subdomain(raw: str | None) -> str:
     return norm
 
 
-_B64URL_RE = re.compile(r"^[A-Za-z0-9_-]+={0,2}$")
+_B64URL_RE = re.compile(r"\A[A-Za-z0-9_-]+={0,2}\Z")
 
 
 def _b64_decode_pubkey(segment: str) -> bytes:

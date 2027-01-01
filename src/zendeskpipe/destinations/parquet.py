@@ -151,7 +151,7 @@ class ParquetDestination:
             tbl_dir = self.output_dir / table_name
             if tbl_dir.exists():
                 empty_stubs: list[Path] = []
-                for ep in sorted(tbl_dir.glob("year=*/month=*/part-*.parquet")):
+                for ep in sorted(tbl_dir.glob("year=*/month=*/*.parquet")):
                     if not ep.is_file():
                         continue
                     try:

@@ -202,12 +202,13 @@ class S3ParquetDestination:
                     f"Cannot list existing objects under '{tbl_prefix}' before switching "
                     f"to --no-partition-by-month ({exc}). Use a separate --s3-uri prefix."
                 ) from exc
-            prefix_slash = tbl_prefix.rstrip("/") + "/"
+            prefix_slash = tbl_prefix.strip("/") + "/"
             empty_stubs: list[str] = []
             for info in infos:
                 if info.type != pafs.FileType.File:
                     continue
-                rel = info.path[len(prefix_slash) :] if info.path.startswith(prefix_slash) else info.path
+                info_norm = info.path.lstrip("/")
+                rel = info_norm[len(prefix_slash) :] if info_norm.startswith(prefix_slash) else info_norm
                 if not (rel.startswith("year=") and "/month=" in rel and rel.endswith(".parquet")):
                     continue
                 try:
