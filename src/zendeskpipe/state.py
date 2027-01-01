@@ -130,6 +130,7 @@ class SyncState:
         entry["streams"] = {}
         entry.pop("initial_start_epoch", None)
         entry.pop("initial_start_tier", None)
+        entry.pop("initial_since_days", None)
         entry["updated_at"] = datetime.now(timezone.utc).isoformat()
 
 

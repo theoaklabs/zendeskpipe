@@ -224,3 +224,162 @@ def test_license_rejects_non_dict_signed_payload():
     sig_b64 = base64.urlsafe_b64encode(sk.sign(payload_b64.encode("ascii"))).decode("ascii").rstrip("=")
     with pytest.raises(LicenseError, match="JSON object"):
         verify_license_key(f"ZP1.{payload_b64}.{sig_b64}", public_key_b64=pub_b64)
+
+
+def test_since_days_narrow_rejected_and_same_value_resumes_cleanly(tmp_path: Path):
+    dest = ParquetDestination(tmp_path / "out")
+    sk = "https://acme.zendesk.com::all"
+    saved_start = int(time.time()) - 30 * 86400
+    state = SyncState()
+    entry = state.source_entry(sk)
+    entry["initial_start_epoch"] = saved_start
+    entry["initial_start_tier"] = "starter"
+    entry["initial_since_days"] = 30
+    state.set_cursor_stream(sk, "tickets", "CUR_30D", completed=False, rows_last_run=10)
+    dest.save_state(state)
+
+    seen: dict[str, tuple] = {}
+
+    class _Client:
+        subdomain = "acme"
+        contacted_hosts = ["acme.zendesk.com"]
+
+        def fetch_ticket_fields(self):
+            return []
+
+        def fetch_groups(self):
+            return []
+
+        def iter_tickets_cursor(self, **kw):
+            seen["tickets"] = (kw.get("start_time"), kw.get("after_cursor"))
+            yield IncrementalPage(items=[], end_of_stream=True, is_final=True)
+
+        def iter_users_cursor(self, **kw):
+            seen["users"] = (kw.get("start_time"), kw.get("after_cursor"))
+            yield IncrementalPage(items=[], end_of_stream=True, is_final=True)
+
+        def iter_organizations(self, **kw):
+            seen["orgs"] = (kw.get("start_time"),)
+            yield IncrementalPage(items=[], end_of_stream=True, is_final=True)
+
+        def iter_ticket_metric_events(self, **kw):
+            yield IncrementalPage(items=[], end_of_stream=True, is_final=True)
+
+        def iter_ticket_events(self, **kw):
+            yield IncrementalPage(items=[], end_of_stream=True, is_final=True)
+
+        def iter_satisfaction_ratings(self, **kw):
+            yield IncrementalPage(items=[], end_of_stream=True, is_final=True)
+
+    # Narrowing 30 -> 7 without --full-refresh must raise ValueError
+    with pytest.raises(ValueError, match="Cannot narrow --since-days"):
+        run_sync(_Client(), dest, _ent("starter", 50_000), SyncConfig(dest_name="parquet", since_days=7))
+
+    # Reusing the exact same --since-days 30 resumes using saved_start seamlessly and clears on completion
+    res = run_sync(_Client(), dest, _ent("starter", 50_000), SyncConfig(dest_name="parquet", since_days=30))
+    assert res.exit_code == 0
+    assert seen["users"] == (saved_start, None)
+    assert seen["orgs"] == (saved_start,)
+    final_entry = dest.load_state().source_entry(sk)
+    assert "initial_since_days" not in final_entry
+    assert "initial_start_epoch" not in final_entry
+
+    # Also verify reset_source pops initial_since_days
+    st = SyncState()
+    e = st.source_entry(sk)
+    e["initial_since_days"] = 30
+    st.reset_source(sk)
+    assert "initial_since_days" not in st.source_entry(sk)
+    dest.close()
+
+
+def test_free_to_paid_reset_when_lookback_cursor_is_only_checkpoint(tmp_path: Path):
+    dest = ParquetDestination(tmp_path / "out")
+    sk = "https://acme.zendesk.com::all"
+    state = SyncState()
+    entry = state.source_entry(sk)
+    entry["initial_start_epoch"] = int(time.time()) - 30 * 86400
+    entry["initial_start_tier"] = "free"
+    sr = state.get_stream(sk, "satisfaction_ratings")
+    sr["lookback_cursor_epoch"] = int(time.time()) - 25 * 86400
+    sr["completed"] = False
+    dest.save_state(state)
+
+    seen: dict[str, int | None] = {}
+
+    class _Client:
+        subdomain = "acme"
+        contacted_hosts = ["acme.zendesk.com"]
+
+        def fetch_ticket_fields(self):
+            return []
+
+        def fetch_groups(self):
+            return []
+
+        def iter_tickets_cursor(self, **kw):
+            seen["tickets"] = kw.get("start_time")
+            yield IncrementalPage(items=[], end_of_stream=True, is_final=True)
+
+        def iter_users_cursor(self, **kw):
+            seen["users"] = kw.get("start_time")
+            yield IncrementalPage(items=[], end_of_stream=True, is_final=True)
+
+        def iter_organizations(self, **kw):
+            seen["orgs"] = kw.get("start_time")
+            yield IncrementalPage(items=[], end_of_stream=True, is_final=True)
+
+        def iter_ticket_metric_events(self, **kw):
+            yield IncrementalPage(items=[], end_of_stream=True, is_final=True)
+
+        def iter_ticket_events(self, **kw):
+            yield IncrementalPage(items=[], end_of_stream=True, is_final=True)
+
+        def iter_satisfaction_ratings(self, **kw):
+            seen["satisfaction_ratings"] = kw.get("start_time")
+            yield IncrementalPage(items=[], end_of_stream=True, is_final=True)
+
+    res = run_sync(_Client(), dest, _ent("starter", 50_000), SyncConfig(dest_name="parquet"))
+    assert res.exit_code == 0
+    assert seen["tickets"] == 0
+    assert seen["users"] == 0
+    assert seen["orgs"] == 0
+    assert seen["satisfaction_ratings"] == 0
+    dest.close()
+
+
+def test_parquet_numeric_chunk_seq_sort_past_six_digits(tmp_path: Path):
+    dest = ParquetDestination(tmp_path / "out")
+    t_schema = build_table_schema("tickets")
+    dest.write_chunk(
+        "tickets",
+        [
+            {"ticket_id": 1, "subject": "OrigJan", "status": "open", "is_deleted": False, "is_scrubbed": False, "created_at": datetime(2025, 1, 10, tzinfo=timezone.utc), "updated_at": datetime(2025, 1, 10, tzinfo=timezone.utc), "synced_at": NOW},
+        ],
+        t_schema,
+    )
+    dest.flush_stream("tickets")
+
+    # Simulate chunk sequence crossing 999999 -> 1000000 (lexicographic sort would put 1000000 before 999999!)
+    dest._chunk_seq = 999998
+    dest.write_chunk(
+        "tickets",
+        [
+            {"ticket_id": 1, "subject": "Chunk999999", "status": "open", "is_deleted": False, "is_scrubbed": False, "created_at": None, "updated_at": datetime(2025, 4, 1, tzinfo=timezone.utc), "synced_at": NOW},
+        ],
+        t_schema,
+    )
+    dest.write_chunk(
+        "tickets",
+        [
+            {"ticket_id": 1, "subject": "Chunk1000000", "status": "solved", "is_deleted": False, "is_scrubbed": False, "created_at": None, "updated_at": datetime(2025, 2, 1, tzinfo=timezone.utc), "synced_at": NOW},
+        ],
+        t_schema,
+    )
+    dest.flush_stream("tickets")
+
+    rows = duckdb.connect().execute(
+        f"SELECT ticket_id, subject, status FROM read_parquet('{tmp_path}/out/tickets/**/*.parquet', hive_partitioning=true)"
+    ).fetchall()
+    assert rows == [(1, "Chunk1000000", "solved")]
+    dest.close()

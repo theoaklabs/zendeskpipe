@@ -187,9 +187,11 @@ def run_sync(
     source_entry = state.source_entry(source_key)
     persisted_start = source_entry.get("initial_start_epoch")
     persisted_tier = source_entry.get("initial_start_tier")
+    persisted_since_days = source_entry.get("initial_since_days")
     streams_map = source_entry.get("streams") if isinstance(source_entry.get("streams"), dict) else {}
     has_active_checkpoints = any(
-        isinstance(st, dict) and bool(st.get("after_cursor") or st.get("watermark_epoch"))
+        isinstance(st, dict)
+        and bool(st.get("after_cursor") or st.get("watermark_epoch") or st.get("lookback_cursor_epoch"))
         for st in streams_map.values()
     )
 
@@ -205,25 +207,42 @@ def run_sync(
             has_active_checkpoints = False
             persisted_start = None
             persisted_tier = None
-        elif (
-            config.since_days is not None
-            and isinstance(persisted_start, int)
-            and not isinstance(persisted_start, bool)
-        ):
-            requested_start = max(0, now_epoch - config.since_days * 86400)
-            if requested_start < persisted_start:
-                raise ValueError(
-                    "Cannot widen --since-days over an existing partial checkpoint without --full-refresh "
-                    "(existing stream cursors would skip older records). Pass --full-refresh to backfill the wider window."
-                )
+            persisted_since_days = None
+        elif config.since_days is not None:
+            if isinstance(persisted_since_days, int) and not isinstance(persisted_since_days, bool):
+                if config.since_days != persisted_since_days:
+                    direction = "widen" if config.since_days > persisted_since_days else "narrow"
+                    raise ValueError(
+                        f"Cannot {direction} --since-days ({persisted_since_days} -> {config.since_days}) over an existing "
+                        "partial checkpoint without --full-refresh (existing stream cursors would be inconsistent). "
+                        "Pass --full-refresh to restart with the new window."
+                    )
+            elif isinstance(persisted_start, int) and not isinstance(persisted_start, bool):
+                requested_start = max(0, now_epoch - config.since_days * 86400)
+                if requested_start < persisted_start or abs(requested_start - persisted_start) > 43200:
+                    direction = "widen" if requested_start < persisted_start else "narrow"
+                    raise ValueError(
+                        f"Cannot {direction} --since-days over an existing partial checkpoint without --full-refresh "
+                        "(existing stream cursors would be inconsistent). Pass --full-refresh to restart with the new window."
+                    )
 
+    has_persisted_since_int = (
+        isinstance(persisted_since_days, int) and not isinstance(persisted_since_days, bool)
+    )
     can_reuse_persisted = (
         not config.full_refresh
-        and config.since_days is None
         and has_active_checkpoints
         and isinstance(persisted_start, int)
         and not isinstance(persisted_start, bool)
         and (persisted_tier != "free" or entitlements.tier == "free")
+        and (
+            config.since_days is None
+            or (has_persisted_since_int and config.since_days == persisted_since_days)
+            or (
+                not has_persisted_since_int
+                and abs(max(0, now_epoch - config.since_days * 86400) - persisted_start) <= 43200
+            )
+        )
     )
     if can_reuse_persisted:
         default_start_epoch = int(persisted_start)
@@ -231,6 +250,7 @@ def run_sync(
         # Clear any stale initial_start_epoch (e.g. Free Sandbox -> Paid upgrade or explicit --since-days).
         source_entry.pop("initial_start_epoch", None)
         source_entry.pop("initial_start_tier", None)
+        source_entry.pop("initial_since_days", None)
         default_start_epoch = (
             max(0, now_epoch - effective_since_days * 86400)
             if effective_since_days is not None
@@ -241,6 +261,15 @@ def run_sync(
         if not truncated:
             source_entry["initial_start_epoch"] = default_start_epoch
             source_entry["initial_start_tier"] = entitlements.tier
+            persist_since = (
+                persisted_since_days
+                if (can_reuse_persisted and has_persisted_since_int)
+                else effective_since_days
+            )
+            if persist_since is not None:
+                source_entry["initial_since_days"] = persist_since
+            else:
+                source_entry.pop("initial_since_days", None)
             dest.save_state(state)
         return SyncResult(
             exit_code=3,
@@ -754,6 +783,7 @@ def run_sync(
     # so upgrading to a paid tier never inherits the 30-day Free Sandbox window).
     source_entry.pop("initial_start_epoch", None)
     source_entry.pop("initial_start_tier", None)
+    source_entry.pop("initial_since_days", None)
 
     # Persist final state (including field_column_map & licensed_subdomains).
     dest.save_state(state)

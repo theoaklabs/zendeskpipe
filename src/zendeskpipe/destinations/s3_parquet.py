@@ -165,10 +165,13 @@ class S3ParquetDestination:
                 pass
 
         # Load staged rows in global arrival order (chunk_seq encoded in stage filename suffix).
-        all_stage_entries: list[tuple[str, str, Path]] = []
+        all_stage_entries: list[tuple[int, str, Path]] = []
         for pkey, stage_files in table_dirty.items():
             for sf in stage_files:
-                seq_key = sf.stem.rsplit("_", 1)[-1]
+                try:
+                    seq_key = int(sf.stem.rsplit("_", 1)[-1])
+                except ValueError:
+                    seq_key = 0
                 all_stage_entries.append((seq_key, pkey, sf))
         all_stage_entries.sort(key=lambda item: item[0])
 
