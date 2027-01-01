@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import sys
@@ -219,13 +220,23 @@ def cmd_sync(
             subdomain, auth_mode.lower(), client_id, client_secret, oauth_scope, email, api_token
         ) as client:
             result = run_sync(client, destination, entitlements, cfg)
-    except PermissionError as exc:
-        click.echo(
-            f"Permission denied writing to '{output_dir}'. If running in Docker, pass "
-            '--user "$(id -u):$(id -g)" (or make the host directory writable by uid 999). '
-            f"Details: {exc}",
-            err=True,
-        )
+    except OSError as exc:
+        if exc.errno == errno.EROFS:
+            click.echo(
+                f"Output directory '{output_dir}' is mounted read-only. Remove ':ro' from the Docker volume mount "
+                f"and pass --user \"$(id -u):$(id -g)\". Details: {exc}",
+                err=True,
+            )
+            sys.exit(1)
+        if exc.errno in (errno.EACCES, errno.EPERM):
+            click.echo(
+                f"Permission denied writing to '{output_dir}'. If running in Docker, pass "
+                '--user "$(id -u):$(id -g)" (or make the host directory writable by uid 999). '
+                f"Details: {exc}",
+                err=True,
+            )
+            sys.exit(1)
+        click.echo(f"Error: {exc}", err=True)
         sys.exit(1)
     except (LicenseError, ZendeskAPIError, ValueError) as exc:
         click.echo(f"Error: {exc}", err=True)
@@ -233,9 +244,6 @@ def cmd_sync(
     finally:
         if destination is not None:
             destination.close()
-
-    if log_http_hosts:
-        click.echo(f"[ZendeskPipe] Contacted HTTP hosts: {result.contacted_hosts}", err=True)
 
     payload = {
         "status": "partial_runtime" if result.partial_runtime else ("truncated" if result.truncated else "ok"),
@@ -257,6 +265,9 @@ def cmd_sync(
             click.echo(f"  {tbl}: {cnt:,} rows")
         for s_name, reason in sorted(result.skipped_streams.items()):
             click.echo(f"  [skipped] {s_name}: {reason}")
+    if log_http_hosts:
+        sys.stdout.flush()
+        click.echo(f"[ZendeskPipe] Contacted HTTP hosts: {result.contacted_hosts}", err=True)
     sys.exit(result.exit_code)
 
 
@@ -294,25 +305,25 @@ def cmd_audit(
         click.echo(f"Audit failed: {exc}", err=True)
         sys.exit(1)
 
-    if log_http_hosts:
-        click.echo(f"[ZendeskPipe] Contacted HTTP hosts: {report['contacted_hosts']}", err=True)
     if json_output:
         click.echo(json.dumps(report, indent=2, sort_keys=True))
-        return
-
-    c = report["counts"]
-    m = report["projected_monthly_mar"]
-    click.echo(f"ZendeskPipe Audit: {report['subdomain']}.zendesk.com ({days}d)")
-    click.echo(f"  Basis: {report['estimation_basis']}")
-    click.echo(f"  Auth: {report['auth']['status']}")
-    click.echo(
-        f"  Counts: {c['total_tickets']:,} total tickets | {c['active_tickets_period']:,} active ({days}d) | "
-        f"{c['total_users']:,} users | {c['total_organizations']:,} orgs | {c['ticket_fields']} fields"
-    )
-    click.echo(f"  Projected Monthly MAR: ~{m['total_estimated_mar']:,}")
-    click.echo(f"  Fivetran Standard Est.: ${report['fivetran_standard_estimate_usd']:,.2f}/mo ({report['fivetran_note']})")
-    click.echo(f"  Zendesk Explore 50K Cap: {report['zendesk_explore_50k_cap']}")
-    click.echo(f"  Recommended Tier: {report['recommended_tier']} ({report['recommended_price']})")
+    else:
+        c = report["counts"]
+        m = report["projected_monthly_mar"]
+        click.echo(f"ZendeskPipe Audit: {report['subdomain']}.zendesk.com ({days}d)")
+        click.echo(f"  Basis: {report['estimation_basis']}")
+        click.echo(f"  Auth: {report['auth']['status']}")
+        click.echo(
+            f"  Counts: {c['total_tickets']:,} total tickets | {c['active_tickets_period']:,} active ({days}d) | "
+            f"{c['total_users']:,} users | {c['total_organizations']:,} orgs | {c['ticket_fields']} fields"
+        )
+        click.echo(f"  Projected Monthly MAR: ~{m['total_estimated_mar']:,}")
+        click.echo(f"  Fivetran Standard Est.: ${report['fivetran_standard_estimate_usd']:,.2f}/mo ({report['fivetran_note']})")
+        click.echo(f"  Zendesk Explore 50K Cap: {report['zendesk_explore_50k_cap']}")
+        click.echo(f"  Recommended Tier: {report['recommended_tier']} ({report['recommended_price']})")
+    if log_http_hosts:
+        sys.stdout.flush()
+        click.echo(f"[ZendeskPipe] Contacted HTTP hosts: {report['contacted_hosts']}", err=True)
 
 
 def _run_doctor(
@@ -346,8 +357,6 @@ def _run_doctor(
         "contacted_hosts": hosts,
         "ready": not has_error,
     }
-    if log_http_hosts:
-        click.echo(f"[ZendeskPipe] Contacted HTTP hosts: {hosts}", err=True)
     if json_output:
         click.echo(json.dumps(payload, indent=2, sort_keys=True))
     else:
@@ -356,6 +365,9 @@ def _run_doctor(
         for p in probes:
             extra = f" (limit={p.get('rate_limit')}, rem={p.get('rate_remaining')})" if p["status"] == "OK" else f" ({p.get('detail', '')})"
             click.echo(f"  [{p['status']}] {p['endpoint']}{extra}")
+    if log_http_hosts:
+        sys.stdout.flush()
+        click.echo(f"[ZendeskPipe] Contacted HTTP hosts: {hosts}", err=True)
     sys.exit(1 if has_error else 0)
 
 

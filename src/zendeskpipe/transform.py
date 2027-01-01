@@ -147,7 +147,7 @@ def make_cf_column_name(title: str, field_id: int) -> str:
     slug = _slugify(title)[:max_slug].rstrip("_") or "f"
     col = f"cf_{slug}{suffix}"
     if not SAFE_CF_COL_RE.match(col):
-        col = f"cf_f_{fid}"
+        col = f"cf_f_{fid}"[:63].rstrip("_")
     return col
 
 
@@ -725,6 +725,46 @@ def transform_ticket_event(
         via_ch = extract_via_channel(child.get("via")) or extract_via_channel(raw.get("via"))
 
         if etype in {"Create", "Change"}:
+            def _filter_custom_field_container(container: Any) -> Any:
+                if isinstance(container, dict):
+                    kept: dict[Any, Any] = {}
+                    for ck, cv in container.items():
+                        cfid = parse_int(ck)
+                        if cfid is None:
+                            continue
+                        if cfid in field_catalog.by_id and str(cfid) not in field_catalog.free_text_field_ids:
+                            kept[ck] = cv
+                    return kept
+                if isinstance(container, list):
+                    kept_list: list[Any] = []
+                    for item in container:
+                        if not isinstance(item, dict):
+                            continue
+                        cfid = parse_int(item.get("id"))
+                        if cfid is None:
+                            continue
+                        if cfid in field_catalog.by_id and str(cfid) not in field_catalog.free_text_field_ids:
+                            kept_list.append(item)
+                    return kept_list
+                return None
+
+            def _touches_redacted_field(ev_child: dict[str, Any]) -> bool:
+                for ck in ev_child:
+                    if ck in RESERVED_EVENT_KEYS or ck == "previous_value":
+                        continue
+                    fname = strip_nul(str(ck))
+                    cfid = parse_int(fname)
+                    if (
+                        fname in FREE_TEXT_HISTORY_FIELDS
+                        or fname in field_catalog.free_text_field_ids
+                        or fname == "custom_ticket_fields"
+                        or (cfid is not None and cfid not in field_catalog.by_id)
+                    ):
+                        return True
+                return False
+
+            child_touches_redacted = exclude_free_text and _touches_redacted_field(child)
+
             for key, val in child.items():
                 if key in RESERVED_EVENT_KEYS:
                     continue
@@ -733,12 +773,45 @@ def transform_ticket_event(
                 meta = field_catalog.by_id.get(fid) if fid is not None else None
                 field_title = meta.title if meta is not None else field_name
 
-                if exclude_free_text and (
+                if exclude_free_text and field_name == "custom_ticket_fields":
+                    filtered = _filter_custom_field_container(val)
+                    new_val = (
+                        json.dumps(strip_nul_recursive(filtered), sort_keys=True)
+                        if filtered is not None
+                        else None
+                    )
+                elif exclude_free_text and field_name == "previous_value":
+                    if isinstance(val, dict):
+                        cleaned_prev = {
+                            pk: pv
+                            for pk, pv in val.items()
+                            if (
+                                str(pk) not in FREE_TEXT_HISTORY_FIELDS
+                                and str(pk) not in field_catalog.free_text_field_ids
+                                and (parse_int(pk) is None or parse_int(pk) in field_catalog.by_id)
+                            )
+                        }
+                        if "custom_ticket_fields" in cleaned_prev:
+                            filt_cf = _filter_custom_field_container(cleaned_prev["custom_ticket_fields"])
+                            if filt_cf is None:
+                                del cleaned_prev["custom_ticket_fields"]
+                            else:
+                                cleaned_prev["custom_ticket_fields"] = filt_cf
+                        new_val = json.dumps(strip_nul_recursive(cleaned_prev), sort_keys=True)
+                    elif child_touches_redacted:
+                        new_val = None
+                    elif isinstance(val, list):
+                        new_val = json.dumps(strip_nul_recursive(val), sort_keys=True)
+                    elif val is None:
+                        new_val = None
+                    else:
+                        new_val = strip_nul(str(val))
+                elif exclude_free_text and (
                     field_name in FREE_TEXT_HISTORY_FIELDS
                     or field_name in field_catalog.free_text_field_ids
                     or (fid is not None and meta is None)
                 ):
-                    new_val: str | None = None
+                    new_val = None
                 elif isinstance(val, (list, dict)):
                     new_val = json.dumps(strip_nul_recursive(val), sort_keys=True)
                 elif val is None:

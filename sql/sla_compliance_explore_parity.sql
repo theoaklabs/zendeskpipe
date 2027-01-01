@@ -1,6 +1,6 @@
 -- SLA achievement rate, breaches, and in-flight at-risk counts by policy, metric, and group.
 -- Run sql/ticket_sla_metrics_view.sql first to create the `ticket_sla_metrics` view.
--- Excludes soft-deleted tickets.
+-- Excludes soft-deleted tickets. Timestamps are stored in UTC (apply AT TIME ZONE for Explore local day boundaries).
 
 WITH tickets AS (
     SELECT ticket_id, group_id, is_deleted

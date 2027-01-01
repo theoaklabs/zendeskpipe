@@ -46,6 +46,13 @@ def _check_ident(name: str) -> str:
     return name
 
 
+def _check_sf_ref(ref: str) -> str:
+    parts = ref.split(".")
+    if not parts or not all(IDENT_RE.match(p) for p in parts):
+        raise ValueError(f"Unsafe Snowflake table reference: '{ref}'")
+    return ref
+
+
 def build_sf_merge_sql(
     target_table: str,
     staging_table: str,
@@ -54,8 +61,12 @@ def build_sf_merge_sql(
     pk: str,
 ) -> str:
     """Build deterministic Snowflake MERGE using _zp_seq QUALIFY dedupe & idempotent scrub guard."""
+    _check_sf_ref(target_table)
+    _check_sf_ref(staging_table)
+    _check_ident(pk)
+    safe_cols = [_check_ident(c) for c in col_names]
     update_clauses: list[str] = []
-    for c in col_names:
+    for c in safe_cols:
         uc = c.upper()
         if c == pk:
             continue

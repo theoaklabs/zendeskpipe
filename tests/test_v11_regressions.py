@@ -312,3 +312,137 @@ def test_cli_help_shows_envvars():
     res_sync = runner.invoke(cli_main, ["sync", "--help"])
     assert "ZENDESKPIPE_S3_URI" in res_sync.output
     assert "SNOWFLAKE_ACCOUNT" in res_sync.output
+
+
+def test_exclude_free_text_redacts_custom_ticket_fields_and_previous_value():
+    now = datetime(2027, 1, 1, 12, 0, tzinfo=timezone.utc)
+    cat = FieldCatalog.build(
+        [
+            {"id": 10, "title": "Secret Text", "type": "text", "removable": True, "active": True, "position": 1},
+            {"id": 20, "title": "Plan", "type": "tagger", "removable": True, "active": True, "position": 2},
+        ],
+        {},
+    )
+    h_rows, _ = transform_ticket_event(
+        {
+            "id": 1,
+            "ticket_id": 1,
+            "child_events": [
+                {
+                    "id": 2,
+                    "event_type": "Change",
+                    "custom_ticket_fields": {"10": "LEAKED_TEXT", "20": "enterprise", "99999": "UNKNOWN_LEAK"},
+                    "previous_value": {"custom_ticket_fields": {"10": "OLD_LEAK", "20": "starter"}},
+                },
+                {
+                    "id": 3,
+                    "event_type": "Change",
+                    "custom_ticket_fields": [{"id": 10, "value": "LIST_LEAK"}, {"id": 20, "value": "pro"}],
+                },
+                {
+                    "id": 4,
+                    "event_type": "Change",
+                    "10": "DIRECT_LEAK",
+                    "previous_value": "DIRECT_OLD_LEAK",
+                },
+                {
+                    "id": 5,
+                    "event_type": "Change",
+                    "status": "solved",
+                    "previous_value": "open",
+                },
+            ],
+        },
+        cat,
+        synced_at=now,
+        exclude_free_text=True,
+    )
+    serialized = json.dumps(h_rows, default=str)
+    for leak in ("LEAKED_TEXT", "UNKNOWN_LEAK", "OLD_LEAK", "LIST_LEAK", "DIRECT_LEAK", "DIRECT_OLD_LEAK"):
+        assert leak not in serialized, f"Leaked {leak}"
+    assert "enterprise" in serialized
+    assert "pro" in serialized
+    assert "open" in serialized
+    assert "solved" in serialized
+
+
+def test_s3_parquet_raises_on_transient_oserror_and_ensures_empty_table(tmp_path: Path):
+    import pyarrow.fs as pafs
+    from zendeskpipe.destinations.s3_parquet import S3ParquetDestination
+
+    root = tmp_path / "s3"
+    (root / "bkt").mkdir(parents=True)
+    local_fs = pafs.SubTreeFileSystem(str(root), pafs.LocalFileSystem())
+    dest = S3ParquetDestination("s3://bkt/zp", filesystem=local_fs)
+
+    # ensure_empty_table writes 0-row parquet on S3/R2
+    sr_schema = build_table_schema("satisfaction_ratings")
+    dest.ensure_empty_table("satisfaction_ratings", sr_schema)
+    assert (root / "bkt" / "zp" / "satisfaction_ratings" / "part-00000.parquet").exists()
+
+    # Transient OSError during _read_existing_parquet MUST raise, not return None
+    boom_fs = MagicMock()
+    boom_fs.get_file_info.side_effect = OSError("Simulated S3 503")
+    boom_dest = S3ParquetDestination("s3://bkt/zp", filesystem=boom_fs)
+    with pytest.raises(OSError, match="Simulated S3 503"):
+        boom_dest._read_existing_parquet("bkt/zp/tickets/year=2027/month=01/part-00000.parquet")
+    with pytest.raises(OSError, match="Simulated S3 503"):
+        boom_dest.load_state()
+    dest.close()
+    boom_dest.close()
+
+
+def test_bq_sf_merge_sql_rejects_injection_and_pg_widens_double_precision():
+    from zendeskpipe.destinations.bigquery import build_bq_merge_sql
+    from zendeskpipe.destinations.snowflake import build_sf_merge_sql
+    from zendeskpipe.destinations.postgres import PostgresDestination
+
+    with pytest.raises(ValueError, match="Unsafe BigQuery"):
+        build_bq_merge_sql("p.d.tickets; DROP TABLE x", "p.d.stg", "tickets", ["ticket_id"], "ticket_id")
+    with pytest.raises(ValueError, match="Unsafe Snowflake"):
+        build_sf_merge_sql("DB.SC.TICKETS", "STG", "tickets", ['BAD"COL'], "ticket_id")
+
+    cur = MagicMock()
+    cur.fetchall.return_value = [("ticket_id", "bigint"), ("cf_score_1", "bigint")]
+    cur.__enter__.return_value = cur
+    cur.__exit__.return_value = False
+    conn = MagicMock()
+    conn.cursor.return_value = cur
+    pg = PostgresDestination("postgresql://unused", conn=conn)
+    pg._ensure_table_and_columns(
+        "tickets",
+        pa.schema([pa.field("ticket_id", pa.int64()), pa.field("cf_score_1", pa.float64())]),
+    )
+    executed = [" ".join(str(a[0]).split()) for a, _ in cur.execute.call_args_list]
+    assert any("DOUBLE PRECISION" in q for q in executed)
+
+
+def test_cli_erofs_and_action_workflow_hardening(monkeypatch: pytest.MonkeyPatch):
+    import errno
+    from zendeskpipe.destinations import parquet as pq_mod
+
+    orig_init = pq_mod.ParquetDestination.__init__
+
+    def _raise_erofs(self, *args, **kwargs):
+        raise OSError(errno.EROFS, "Read-only file system", "/data/out/ticket_fields")
+
+    monkeypatch.setattr(pq_mod.ParquetDestination, "__init__", _raise_erofs)
+    runner = CliRunner()
+    res = runner.invoke(
+        cli_main,
+        ["sync", "--subdomain", "acme", "--client-id", "c", "--client-secret", "s", "--output-dir", "/data/out"],
+    )
+    assert res.exit_code == 1
+    assert "mounted read-only" in res.output
+    assert "Traceback" not in res.output
+    monkeypatch.setattr(pq_mod.ParquetDestination, "__init__", orig_init)
+
+    action_txt = (REPO_ROOT / "action.yml").read_text(encoding="utf-8")
+    assert 'DOCKER_USER_ARGS=(--user "$(id -u):$(id -g)")' in action_txt
+    assert "allow_partial_exit_code" in action_txt
+    assert "pii_salt:" in action_txt
+    assert "GITHUB_WORKSPACE" in action_txt
+
+    wf_txt = (REPO_ROOT / "examples" / "github-actions" / "zendeskpipe-sync.yml").read_text(encoding="utf-8")
+    assert "concurrency:" in wf_txt
+    assert "cancel-in-progress: false" in wf_txt

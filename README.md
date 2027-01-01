@@ -13,7 +13,7 @@ Built by [Oak Labs LLC](https://www.theoaklabs.com/zendeskpipe) as a signed Dock
 
 ## Why Teams Run ZendeskPipe
 - **Ready for Zendesk's April 30, 2027 API Token Shutdown:** Uses first-party **Confidential OAuth (`client_credentials`)** by default with automatic in-memory token refresh (proactive refresh before `expires_in` plus single `401` retry). Legacy `--auth-mode api-token` remains available only as a deprecated fallback with loud warnings.
-- **First-Party Incremental Exports:** Runs directly inside your own infrastructure using your own Zendesk OAuth client, staying exempt from third-party `/api/v2/incremental/*` restrictions.
+- **First-Party Incremental Exports:** Runs directly inside your own infrastructure using your own Zendesk OAuth client, staying exempt from third-party `/api/v2/incremental/*` restrictions. *(Note: Zendesk enforces its 10/20 RPM incremental rate limits tenant-wide; if running alongside Fivetran during cutover, stagger schedules or expect brief backoff.)*
 - **Zero Fivetran MAR Blowups & No Explore 50,000-Row Cap:** Flat monthly pricing regardless of `ticket_field_history` churn or bulk macro updates.
 - **Zero-dbt BI-Ready Tables:** Flattens numeric `custom_fields` into rename-pinned typed `cf_{slug}_{id}` columns, sideloads authoritative `metric_sets` (zero reopen math), keeps raw `ticket_metric_events` immutable, and ships 6 DuckDB-tested SQL starter queries.
 - **Bounded `<512 MB` RAM on 7 GB CI Runners:** Streams sequentially one stream at a time with monthly-partitioned Parquet/S3 output (`year=YYYY/month=MM/`), 5K-row Postgres `COPY` batches, 25K-row BigQuery Parquet staging loads, and 25K-row Snowflake Parquet `PUT`/`COPY`.
@@ -35,7 +35,7 @@ Built by [Oak Labs LLC](https://www.theoaklabs.com/zendeskpipe) as a signed Dock
    Every request is locked strictly to `https://<subdomain>.zendesk.com`. License checks (`ZP1.*` Ed25519 keys) execute 100% offline with zero network calls.
 3. **Self-Build in 60 Seconds:** Prefer building inside your own registry?
    ```bash
-   docker build -t internal/zendeskpipe https://github.com/theoaklabs/zendeskpipe.git#v1.1.0
+   docker build -t internal/zendeskpipe https://github.com/theoaklabs/zendeskpipe.git#v1.1.1
    ```
 
 ## Quick Start (Confidential OAuth -> Local Parquet)

@@ -512,6 +512,8 @@ def run_sync(
     _ensure_empty_table(dest, "ticket_field_history", hist_schema)
     _flush_buffer(dest, "ticket_comments", cmt_buf, cmt_schema, counts)
     dest.flush_stream("ticket_comments")
+    if not effective_exclude_comments:
+        _ensure_empty_table(dest, "ticket_comments", cmt_schema)
     if not truncated:
         state.advance_watermark_stream(
             source_key,
@@ -543,6 +545,7 @@ def run_sync(
     sr_buf: list[dict[str, Any]] = []
     sr_seen = 0
     sr_high: int | None = None
+    sr_completed = True
     try:
         for page in client.iter_satisfaction_ratings(
             start_time=sr_start,
@@ -562,6 +565,10 @@ def run_sync(
                     _flush_buffer(dest, "satisfaction_ratings", sr_buf, sr_schema, counts)
             if page.end_time is not None:
                 sr_high = max(sr_high or 0, page.end_time)
+            if budget.exceeded() and not page.is_final:
+                partial_runtime = True
+                sr_completed = False
+                break
         _flush_buffer(dest, "satisfaction_ratings", sr_buf, sr_schema, counts)
         dest.flush_stream("satisfaction_ratings")
         _ensure_empty_table(dest, "satisfaction_ratings", sr_schema)
@@ -570,7 +577,7 @@ def run_sync(
                 source_key,
                 "satisfaction_ratings",
                 sr_high,
-                completed=True,
+                completed=sr_completed,
                 rows_last_run=sr_seen,
                 overlap_seconds=0,
             )
@@ -586,11 +593,11 @@ def run_sync(
     # Persist final state (including field_column_map & licensed_subdomains).
     dest.save_state(state)
     return SyncResult(
-        exit_code=2 if truncated else 0,
+        exit_code=3 if partial_runtime else (2 if truncated else 0),
         tier=entitlements.tier,
         subdomain=subdomain,
         truncated=truncated,
-        partial_runtime=False,
+        partial_runtime=partial_runtime,
         rows_by_table=counts,
         skipped_streams=skipped,
         contacted_hosts=client.contacted_hosts,

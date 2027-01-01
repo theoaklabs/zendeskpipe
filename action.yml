@@ -71,7 +71,7 @@ inputs:
     required: false
     default: "zendesk"
   bq_project:
-    description: "GCP project ID for --dest bigquery"
+    description: "GCP project ID for --dest bigquery (note: GOOGLE_APPLICATION_CREDENTIALS file must live inside $GITHUB_WORKSPACE)"
     required: false
     default: ""
   bq_dataset:
@@ -83,7 +83,7 @@ inputs:
     required: false
     default: ""
   sf_account:
-    description: "Snowflake account identifier"
+    description: "Snowflake account identifier (note: SNOWFLAKE_PRIVATE_KEY_PATH file must live inside $GITHUB_WORKSPACE)"
     required: false
     default: ""
   sf_user:
@@ -119,9 +119,13 @@ inputs:
     required: false
     default: "false"
   hash_user_pii:
-    description: "Replace users.email/phone/name with salted SHA-256 hashes (true/false)"
+    description: "Replace users.email/phone/name with salted SHA-256 hashes (requires pii_salt / ZENDESKPIPE_PII_SALT)"
     required: false
     default: "false"
+  pii_salt:
+    description: "Optional salt for --hash-user-pii (sets ZENDESKPIPE_PII_SALT when non-empty)"
+    required: false
+    default: ""
   include_raw_custom_fields:
     description: "Emit companion cf_*_raw columns for tagger/multiselect fields (true/false)"
     required: false
@@ -138,6 +142,10 @@ inputs:
     description: "Graceful runtime budget cap for large backfills (exits 3 on partial)"
     required: false
     default: ""
+  allow_partial_exit_code:
+    description: "Treat graceful budget stop (exit code 3) as success with a notice so scheduled backfills stay green (true/false)"
+    required: false
+    default: "true"
   full_refresh:
     description: "Ignore saved watermarks and re-sync from scratch (true/false)"
     required: false
@@ -186,16 +194,22 @@ runs:
         ZP_EXCLUDE_COMMENTS: ${{ inputs.exclude_comments }}
         ZP_EXCLUDE_FREE_TEXT: ${{ inputs.exclude_free_text }}
         ZP_HASH_USER_PII: ${{ inputs.hash_user_pii }}
+        ZP_PII_SALT: ${{ inputs.pii_salt }}
         ZP_INCLUDE_RAW_CF: ${{ inputs.include_raw_custom_fields }}
         ZP_MAX_CF: ${{ inputs.max_custom_field_columns }}
         ZP_PARTITION: ${{ inputs.partition_by_month }}
         ZP_MAX_RUNTIME: ${{ inputs.max_runtime_minutes }}
+        ZP_ALLOW_PARTIAL: ${{ inputs.allow_partial_exit_code }}
         ZP_FULL: ${{ inputs.full_refresh }}
         ZP_LOG_HOSTS: ${{ inputs.log_http_hosts }}
         ZP_IMAGE: ${{ inputs.image }}
       run: |
         set -euo pipefail
+        if [ -n "${ZP_PII_SALT}" ]; then
+          export ZENDESKPIPE_PII_SALT="${ZP_PII_SALT}"
+        fi
         ARGS=("${ZP_CMD}")
+        DOCKER_USER_ARGS=()
         if [ "${ZP_CMD}" = "check-license" ] || [ "${ZP_CMD}" = "license-info" ]; then
           ARGS+=(--subdomain "${ZENDESK_SUBDOMAIN}")
         else
@@ -215,11 +229,13 @@ runs:
           if [ "${ZP_FULL}" = "true" ]; then ARGS+=(--full-refresh); fi
           if [ "${ZP_DEST}" = "parquet" ]; then
             mkdir -p "${GITHUB_WORKSPACE:-$PWD}/out"
+            DOCKER_USER_ARGS=(--user "$(id -u):$(id -g)")
             ARGS+=(--output-dir /data/out)
           fi
         fi
 
-        docker run --rm \
+        set +e
+        docker run --rm "${DOCKER_USER_ARGS[@]}" \
           -v "${GITHUB_WORKSPACE:-$PWD}:/data" \
           -e ZENDESK_SUBDOMAIN -e ZENDESK_CLIENT_ID -e ZENDESK_CLIENT_SECRET -e ZENDESK_OAUTH_SCOPE \
           -e ZENDESK_EMAIL -e ZENDESK_API_TOKEN \
@@ -231,3 +247,10 @@ runs:
           -e SNOWFLAKE_PRIVATE_KEY_PATH -e SNOWFLAKE_PRIVATE_KEY_PASSPHRASE \
           -e SNOWFLAKE_DATABASE -e SNOWFLAKE_SCHEMA -e SNOWFLAKE_WAREHOUSE -e SNOWFLAKE_ROLE \
           "${ZP_IMAGE}" "${ARGS[@]}"
+        RC=$?
+        set -e
+        if [ "${RC}" -eq 3 ] && [ "${ZP_ALLOW_PARTIAL}" = "true" ]; then
+          echo "::notice::ZendeskPipe paused cleanly at max_runtime_minutes budget (exit 3); next scheduled run resumes from saved checkpoints."
+          exit 0
+        fi
+        exit "${RC}"

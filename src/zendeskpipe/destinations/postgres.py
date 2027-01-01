@@ -185,6 +185,21 @@ class PostgresDestination:
                     existing_cols[c] = pg_type
                 elif (
                     c.startswith("cf_")
+                    and pg_type == "DOUBLE PRECISION"
+                    and existing_cols[c] in {"BIGINT", "INTEGER", "SMALLINT"}
+                ):
+                    cur.execute(
+                        sql.SQL(
+                            "ALTER TABLE {} ALTER COLUMN {} TYPE DOUBLE PRECISION USING {}::DOUBLE PRECISION"
+                        ).format(
+                            sql.Identifier(self.schema, safe_table),
+                            sql.Identifier(c),
+                            sql.Identifier(c),
+                        )
+                    )
+                    existing_cols[c] = "DOUBLE PRECISION"
+                elif (
+                    c.startswith("cf_")
                     and pg_type == "TEXT"
                     and existing_cols[c] not in {"TEXT", "CHARACTER VARYING"}
                 ):

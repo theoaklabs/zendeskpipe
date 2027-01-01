@@ -77,24 +77,26 @@ class S3ParquetDestination:
     def _read_existing_parquet(self, obj_path: str) -> pa.Table | None:
         try:
             info = self.fs.get_file_info(obj_path)
-            if info.type != pafs.FileType.File:
+            if info.type == pafs.FileType.NotFound:
                 return None
+            if info.type != pafs.FileType.File:
+                raise OSError(f"Expected Parquet file at '{obj_path}', got {info.type}.")
             with self.fs.open_input_file(obj_path) as fh:
                 return pq.read_table(fh)
         except FileNotFoundError:
-            return None
-        except OSError:
             return None
 
     def load_state(self) -> SyncState:
         path = self._state_path()
         try:
             info = self.fs.get_file_info(path)
-            if info.type != pafs.FileType.File:
+            if info.type == pafs.FileType.NotFound:
                 return SyncState()
+            if info.type != pafs.FileType.File:
+                raise OSError(f"Expected state file at '{path}', got {info.type}.")
             with self.fs.open_input_stream(path) as fh:
                 return SyncState.from_dict(json.loads(fh.read().decode("utf-8")))
-        except (FileNotFoundError, OSError, json.JSONDecodeError):
+        except (FileNotFoundError, json.JSONDecodeError):
             return SyncState()
 
     def save_state(self, state: SyncState) -> None:
@@ -201,6 +203,36 @@ class S3ParquetDestination:
                     os.unlink(tmp_name)
                 except OSError:
                     pass
+
+    def ensure_empty_table(self, table_name: str, schema: pa.Schema) -> None:
+        """Write a 0-row typed Parquet file on S3/R2 when a stream completes cleanly with no rows."""
+        table_path = self._object_path(table_name)
+        try:
+            infos = self.fs.get_file_info(pafs.FileSelector(table_path, recursive=True, allow_not_found=True))
+        except FileNotFoundError:
+            infos = []
+        if any(i.type == pafs.FileType.File and i.path.endswith(".parquet") for i in infos):
+            return
+
+        obj_path = self._object_path(f"{table_name}/part-00000.parquet")
+        empty_tbl = rows_to_typed_table([], schema)
+        fd, tmp_name = tempfile.mkstemp(prefix=".zp_s3_empty_", suffix=".parquet", dir=str(self._stage_root))
+        os.close(fd)
+        try:
+            pq.write_table(empty_tbl, tmp_name, compression="snappy")
+            parent = obj_path.rsplit("/", 1)[0]
+            if parent and parent != obj_path:
+                try:
+                    self.fs.create_dir(parent, recursive=True)
+                except OSError:
+                    pass
+            with open(tmp_name, "rb") as src, self.fs.open_output_stream(obj_path) as dst:
+                shutil.copyfileobj(src, dst)
+        finally:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
 
     def close(self) -> None:
         shutil.rmtree(self._stage_root, ignore_errors=True)

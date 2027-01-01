@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import uuid
 from typing import Any
@@ -20,6 +21,21 @@ from zendeskpipe.state import SyncState
 from zendeskpipe.transform import TABLE_PRIMARY_KEYS
 
 STATE_TABLE = "_zendeskpipe_state"
+BQ_IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,127}$")
+BQ_REF_PART_RE = re.compile(r"^[a-zA-Z0-9_-]{1,128}$")
+
+
+def _check_bq_ident(name: str) -> str:
+    if not BQ_IDENT_RE.match(name):
+        raise ValueError(f"Unsafe BigQuery identifier: '{name}'")
+    return name
+
+
+def _check_bq_ref(ref: str) -> str:
+    parts = ref.split(".")
+    if not parts or not all(BQ_REF_PART_RE.match(p) for p in parts):
+        raise ValueError(f"Unsafe BigQuery table reference: '{ref}'")
+    return ref
 
 
 def _arrow_to_bq_type(dtype: pa.DataType) -> str:
@@ -44,8 +60,12 @@ def build_bq_merge_sql(
     pk: str,
 ) -> str:
     """Build deterministic BigQuery MERGE using _zp_seq QUALIFY dedupe & idempotent scrub guard."""
+    _check_bq_ref(target_ref)
+    _check_bq_ref(staging_ref)
+    _check_bq_ident(pk)
+    safe_cols = [_check_bq_ident(c) for c in col_names]
     update_clauses: list[str] = []
-    for c in col_names:
+    for c in safe_cols:
         if c == pk:
             continue
         if table_name == "tickets" and c == "deleted_detected_at":
