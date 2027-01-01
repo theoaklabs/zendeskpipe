@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import json
+import math
 import os
 import re
 import sys
@@ -26,8 +27,12 @@ def _redact_secrets(message: str, extra_secrets: list[str | None] | None = None)
     text = str(message)
     # Redact URI userinfo passwords including unencoded '@' inside password (match up to last '@' before host).
     text = re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:@/\s]+:)([^/\s]+)(@)", r"\1***\3", text)
-    # Redact key=value password patterns including single- or double-quoted libpq values.
-    text = re.sub(r"""(?i)(password\s*=\s*)(?:'[^']*'|"[^"]*"|[^\s&;"']+)""", r"\1***", text)
+    # Redact key=value password patterns including single- or double-quoted libpq values (with escapes).
+    text = re.sub(
+        r"""(?i)(password\s*=\s*)(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|[^\s&;"']+)""",
+        r"\1***",
+        text,
+    )
     candidates = [
         os.environ.get("ZENDESK_CLIENT_SECRET"),
         os.environ.get("ZENDESK_API_TOKEN"),
@@ -97,6 +102,18 @@ def main() -> None:
     """Zero-egress Customer-VPC Zendesk Support & SLA warehouse runner."""
 
 
+def _validate_finite_positive(
+    ctx: click.Context,
+    param: click.Parameter,
+    value: float | None,
+) -> float | None:
+    if value is None:
+        return None
+    if not math.isfinite(value) or value <= 0.0:
+        raise click.BadParameter("must be a finite number greater than 0.")
+    return value
+
+
 @main.command("sync")
 @_auth_options
 @click.option(
@@ -136,7 +153,7 @@ def main() -> None:
 @click.option("--include-raw-custom-fields", is_flag=True, default=False, help="Emit companion cf_*_raw columns.")
 @click.option("--max-custom-field-columns", type=click.IntRange(min=0), default=150, show_default=True, help="Max flattened cf_* columns (overflow kept in JSON).")
 @click.option("--partition-by-month/--no-partition-by-month", default=True, show_default=True, help="Partition large Parquet/S3 tables by year=YYYY/month=MM/.")
-@click.option("--max-runtime-minutes", type=click.FloatRange(min=0.0, min_open=True), default=None, help="Graceful budget stop (exit code 3).")
+@click.option("--max-runtime-minutes", type=click.FloatRange(min=0.0, min_open=True), callback=_validate_finite_positive, default=None, help="Graceful budget stop (exit code 3).")
 @click.option("--license-key", envvar="ZENDESKPIPE_LICENSE_KEY", show_envvar=True, default=None, help="Offline Ed25519 ZP1 license key.")
 @click.option("--json-output", is_flag=True, default=False, help="Print machine-readable JSON summary.")
 def cmd_sync(
@@ -207,12 +224,14 @@ def cmd_sync(
                 raise click.UsageError("--bq-project (or BQ_PROJECT) is required for --dest bigquery.")
             try:
                 from zendeskpipe.destinations.bigquery import BigQueryDestination
-            except ModuleNotFoundError as exc:
-                raise click.UsageError(
-                    'BigQuery support requires the optional extra: pip install "zendeskpipe[bigquery]"'
-                ) from exc
 
-            destination = BigQueryDestination(bq_project, bq_dataset, location=bq_location)
+                destination = BigQueryDestination(bq_project, bq_dataset, location=bq_location)
+            except ModuleNotFoundError as exc:
+                if exc.name and exc.name.split(".")[0] == "google":
+                    raise click.UsageError(
+                        'BigQuery support requires the optional extra: pip install "zendeskpipe[bigquery]"'
+                    ) from exc
+                raise
         elif dest_key == "snowflake":
             if not (sf_account and sf_user and sf_database and sf_warehouse):
                 raise click.UsageError(
@@ -220,22 +239,24 @@ def cmd_sync(
                 )
             try:
                 from zendeskpipe.destinations.snowflake import SnowflakeDestination
-            except ModuleNotFoundError as exc:
-                raise click.UsageError(
-                    'Snowflake support requires the optional extra: pip install "zendeskpipe[snowflake]"'
-                ) from exc
 
-            destination = SnowflakeDestination(
-                account=sf_account,
-                user=sf_user,
-                database=sf_database,
-                schema=sf_schema,
-                warehouse=sf_warehouse,
-                role=sf_role,
-                password=os.environ.get("SNOWFLAKE_PASSWORD"),
-                private_key_path=os.environ.get("SNOWFLAKE_PRIVATE_KEY_PATH"),
-                private_key_passphrase=os.environ.get("SNOWFLAKE_PRIVATE_KEY_PASSPHRASE"),
-            )
+                destination = SnowflakeDestination(
+                    account=sf_account,
+                    user=sf_user,
+                    database=sf_database,
+                    schema=sf_schema,
+                    warehouse=sf_warehouse,
+                    role=sf_role,
+                    password=os.environ.get("SNOWFLAKE_PASSWORD"),
+                    private_key_path=os.environ.get("SNOWFLAKE_PRIVATE_KEY_PATH"),
+                    private_key_passphrase=os.environ.get("SNOWFLAKE_PRIVATE_KEY_PASSPHRASE"),
+                )
+            except ModuleNotFoundError as exc:
+                if exc.name and exc.name.split(".")[0] == "snowflake":
+                    raise click.UsageError(
+                        'Snowflake support requires the optional extra: pip install "zendeskpipe[snowflake]"'
+                    ) from exc
+                raise
         else:
             raise click.UsageError(f"Unsupported destination: {dest_key}")
 
@@ -327,7 +348,7 @@ def cmd_sync(
 
 @main.command("audit")
 @_auth_options
-@click.option("--days", type=click.IntRange(min=1), default=30, show_default=True, help="Lookback window in days for active ticket counts.")
+@click.option("--days", type=click.IntRange(min=1, max=3650), default=30, show_default=True, help="Lookback window in days for active ticket counts (1-3650).")
 @click.option(
     "--support-type-scope",
     type=click.Choice(["all", "agent", "ai_agent"], case_sensitive=False),
@@ -418,6 +439,7 @@ def _run_doctor(
             auth_info = client.ensure_auth()
             probes = client.probe_endpoints(support_type_scope=support_type_scope.lower())
             hosts = client.contacted_hosts
+            norm_subdomain = client.subdomain
     except (ZendeskAPIError, ValueError) as exc:
         safe_msg = _redact_secrets(str(exc), [client_secret, api_token])
         click.echo(f"Doctor failed: {safe_msg}", err=True)
@@ -427,20 +449,25 @@ def _run_doctor(
         click.echo(f"Doctor failed ({type(exc).__name__}): {safe_msg}", err=True)
         sys.exit(1)
 
-    has_error = any(p["status"] == "ERROR" for p in probes)
+    safe_probes = []
+    for p in probes:
+        if "detail" in p and p["detail"] is not None:
+            p = {**p, "detail": _redact_secrets(str(p["detail"]), [client_secret, api_token])}
+        safe_probes.append(p)
+    has_error = any(p["status"] == "ERROR" for p in safe_probes)
     payload = {
-        "subdomain": subdomain,
+        "subdomain": norm_subdomain,
         "auth": auth_info,
-        "probes": probes,
+        "probes": safe_probes,
         "contacted_hosts": hosts,
         "ready": not has_error,
     }
     if json_output:
         click.echo(json.dumps(payload, indent=2, sort_keys=True))
     else:
-        click.echo(f"ZendeskPipe Doctor: {subdomain}")
+        click.echo(f"ZendeskPipe Doctor: {norm_subdomain}")
         click.echo(f"  Auth: {json.dumps(auth_info)}")
-        for p in probes:
+        for p in safe_probes:
             extra = f" (limit={p.get('rate_limit')}, rem={p.get('rate_remaining')})" if p["status"] == "OK" else f" ({p.get('detail', '')})"
             click.echo(f"  [{p['status']}] {p['endpoint']}{extra}")
     if log_http_hosts:
@@ -456,8 +483,9 @@ def _run_doctor(
     type=click.Choice(["all", "agent", "ai_agent"], case_sensitive=False),
     default="all",
     show_default=True,
+    help="Ticket scope for endpoint probes.",
 )
-@click.option("--json-output", is_flag=True, default=False)
+@click.option("--json-output", is_flag=True, default=False, help="Print machine-readable JSON summary.")
 def cmd_doctor(
     subdomain: str,
     auth_mode: str,
@@ -484,8 +512,9 @@ def cmd_doctor(
     type=click.Choice(["all", "agent", "ai_agent"], case_sensitive=False),
     default="all",
     show_default=True,
+    help="Ticket scope for endpoint probes.",
 )
-@click.option("--json-output", is_flag=True, default=False)
+@click.option("--json-output", is_flag=True, default=False, help="Print machine-readable JSON summary.")
 def cmd_verify_auth(
     subdomain: str,
     auth_mode: str,

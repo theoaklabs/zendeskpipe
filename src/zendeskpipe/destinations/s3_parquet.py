@@ -154,15 +154,31 @@ class S3ParquetDestination:
         base_schema = self._schemas.get(table_name)
         is_partitioned = self.partition_by_month and table_name in PARTITIONED_TABLES
 
-        # Clean up legacy unpartitioned root stub when writing partitioned output.
+        # Guard legacy unpartitioned root file: delete only if 0-row stub, refuse to wipe data.
         if is_partitioned and any(pkey for pkey in table_dirty):
             root_stub = self._object_path(f"{table_name}/part-00000.parquet")
+            root_exists = False
             try:
                 info = self.fs.get_file_info(root_stub)
-                if info.type == pafs.FileType.File:
-                    self.fs.delete_file(root_stub)
+                root_exists = info.type == pafs.FileType.File
             except OSError:
-                pass
+                root_exists = False
+            if root_exists:
+                try:
+                    with self.fs.open_input_file(root_stub) as fh:
+                        root_rows = pq.read_metadata(fh).num_rows
+                except Exception:
+                    root_rows = 0
+                if root_rows > 0:
+                    raise ValueError(
+                        f"Refusing to delete populated unpartitioned file '{root_stub}' "
+                        f"({root_rows:,} rows) when switching to --partition-by-month. "
+                        "Use a separate --s3-uri prefix or clear the table prefix and run --full-refresh."
+                    )
+                try:
+                    self.fs.delete_file(root_stub)
+                except OSError:
+                    pass
 
         # Load staged rows in global arrival order (chunk_seq encoded in stage filename suffix).
         all_stage_entries: list[tuple[int, str, Path]] = []
@@ -207,7 +223,7 @@ class S3ParquetDestination:
                         with self.fs.open_input_file(unk_stub) as fh:
                             if pq.read_metadata(fh).num_rows == 0:
                                 self.fs.delete_file(unk_stub)
-                except OSError:
+                except Exception:
                     pass
 
             def _missing_primary_ts(r: dict[str, Any]) -> bool:

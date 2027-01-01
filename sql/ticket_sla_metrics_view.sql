@@ -90,7 +90,7 @@ SELECT
     COALESCE(l.last_lifecycle_event = 'pause', FALSE) AS is_paused,
     (
         NOT COALESCE(l.last_lifecycle_event = 'fulfill', FALSE)
-        AND (a.activated_at IS NOT NULL OR a.is_breached OR l.last_lifecycle_event = 'pause')
+        AND (a.activated_at IS NOT NULL OR a.is_breached OR COALESCE(l.last_lifecycle_event = 'pause', FALSE))
     ) AS is_in_flight,
     CASE
         WHEN s.sla_policy_id IS NULL THEN 'no_sla'

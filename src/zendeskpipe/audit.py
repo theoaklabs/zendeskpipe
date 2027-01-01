@@ -6,7 +6,7 @@ import time
 from typing import Any
 
 from zendeskpipe.transform import parse_int
-from zendeskpipe.zendesk_client import ZendeskAPIError, ZendeskClient
+from zendeskpipe.zendesk_client import ZendeskAPIError, ZendeskAuthError, ZendeskClient
 
 
 def estimate_fivetran_monthly_usd(monthly_mar: int) -> float:
@@ -35,8 +35,8 @@ def run_audit(
     support_type_scope: str = "all",
 ) -> dict[str, Any]:
     """Run <10s audit using 4 count endpoints + max 2 sample pages of trailing 24h events."""
-    if days < 1:
-        raise ValueError("--days must be >= 1.")
+    if days < 1 or days > 3650:
+        raise ValueError("--days must be between 1 and 3650.")
     auth_info = client.ensure_auth()
     counts = client.fetch_counts(days=days)
     warnings: list[str] = []
@@ -45,6 +45,8 @@ def run_audit(
     try:
         ticket_fields = client.fetch_ticket_fields()
         ticket_fields_count = len(ticket_fields)
+    except ZendeskAuthError:
+        raise
     except ZendeskAPIError as exc:
         ticket_fields_count = None
         warnings.append(f"ticket_fields endpoint unavailable (HTTP {exc.status_code or 'err'})")
@@ -104,6 +106,8 @@ def run_audit(
                         sample_child_changes += 1
                     elif et == "Comment":
                         sample_comments += 1
+    except ZendeskAuthError:
+        raise
     except ZendeskAPIError as exc:
         te_unavailable = True
         warnings.append(f"ticket_events sample unavailable (HTTP {exc.status_code or 'err'})")
@@ -118,6 +122,8 @@ def run_audit(
                 tid = parse_int(ev.get("ticket_id")) if isinstance(ev, dict) else None
                 if tid is not None:
                     sample_tme_tickets.add(tid)
+    except ZendeskAuthError:
+        raise
     except ZendeskAPIError as exc:
         if exc.status_code in {403, 404}:
             tme_unavailable = True

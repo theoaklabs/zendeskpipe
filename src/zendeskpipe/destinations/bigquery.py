@@ -52,8 +52,10 @@ def _check_bq_ref(ref: str) -> str:
         proj = ".".join(parts[:-2])
         _check_bq_project(proj)
         rest = parts[-2:]
-    else:
+    elif len(parts) == 2:
         rest = parts
+    else:
+        raise ValueError(f"Unsafe BigQuery table reference: '{ref}'")
     if not all(BQ_REF_PART_RE.match(p) for p in rest):
         raise ValueError(f"Unsafe BigQuery table reference: '{ref}'")
     return ref
@@ -314,7 +316,10 @@ class BigQueryDestination:
         try:
             self.client.query(merge_sql).result()
         finally:
-            self.client.delete_table(staging_ref, not_found_ok=True)
+            try:
+                self.client.delete_table(staging_ref, not_found_ok=True)
+            except Exception:
+                pass
 
     def close(self) -> None:
         for ref in list(self._staging_tables.values()):

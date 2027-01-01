@@ -35,7 +35,7 @@ Built by [Oak Labs LLC](https://www.theoaklabs.com/zendeskpipe) as a signed Dock
    Every request is locked strictly to `https://<subdomain>.zendesk.com`. License checks (`ZP1.*` Ed25519 keys) execute 100% offline with zero network calls.
 3. **Self-Build in 60 Seconds:** Prefer building inside your own registry?
    ```bash
-   docker build -t internal/zendeskpipe https://github.com/theoaklabs/zendeskpipe.git#v1.1.5
+   docker build -t internal/zendeskpipe https://github.com/theoaklabs/zendeskpipe.git#v1.1.6
    ```
 
 ## Quick Start (Confidential OAuth -> Local Parquet)

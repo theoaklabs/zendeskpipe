@@ -2,8 +2,8 @@
 -- Note: Zendesk incremental/ticket_events does not guarantee API previous_value,
 -- so transitions are derived deterministically with SQL LAG().
 -- Dialect portability (this template uses DuckDB syntax):
---   Postgres:  EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - t.created_at)) / 3600.0
---   BigQuery:  TIMESTAMP_DIFF(CURRENT_TIMESTAMP(), t.created_at, HOUR) and CAST(COUNT(*) AS STRING)
+--   Postgres:  EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - t.created_at)) / 3600.0 and CAST(COUNT(*) AS DOUBLE PRECISION)
+--   BigQuery:  TIMESTAMP_DIFF(CURRENT_TIMESTAMP(), t.created_at, HOUR), CAST(COUNT(*) AS STRING), and CAST(COUNT(*) AS FLOAT64)
 --   Snowflake: DATEDIFF('hour', t.created_at, CURRENT_TIMESTAMP())
 
 WITH tickets AS (

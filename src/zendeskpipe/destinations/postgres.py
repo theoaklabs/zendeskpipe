@@ -100,20 +100,37 @@ class PostgresDestination:
         self.schema = _check_ident(schema)
         self._owns_conn = conn is None
         self.conn = conn if conn is not None else psycopg.connect(dsn, autocommit=False)
-        with self.conn.cursor() as cur:
-            cur.execute(
-                sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(self.schema))
-            )
-            cur.execute(
-                sql.SQL(
-                    "CREATE TABLE IF NOT EXISTS {} ("
-                    "source_key TEXT PRIMARY KEY, "
-                    "state_json TEXT NOT NULL, "
-                    "updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()"
-                    ")"
-                ).format(sql.Identifier(self.schema, STATE_TABLE))
-            )
-        self.conn.commit()
+        try:
+            with self.conn.cursor() as cur:
+                cur.execute(
+                    "SELECT 1 FROM pg_namespace WHERE nspname = %s",
+                    (self.schema,),
+                )
+                if cur.fetchone() is None:
+                    cur.execute(
+                        sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(self.schema))
+                    )
+                cur.execute(
+                    sql.SQL(
+                        "CREATE TABLE IF NOT EXISTS {} ("
+                        "source_key TEXT PRIMARY KEY, "
+                        "state_json TEXT NOT NULL, "
+                        "updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()"
+                        ")"
+                    ).format(sql.Identifier(self.schema, STATE_TABLE))
+                )
+            self.conn.commit()
+        except BaseException:
+            try:
+                self.conn.rollback()
+            except Exception:
+                pass
+            if self._owns_conn:
+                try:
+                    self.conn.close()
+                except Exception:
+                    pass
+            raise
         self._ensured_cols: dict[str, dict[str, str]] = {}
 
     def load_state(self) -> SyncState:

@@ -247,7 +247,7 @@ runs:
           CRED_ABS="$(realpath "${GOOGLE_APPLICATION_CREDENTIALS}")"
           case "${CRED_ABS}" in
             "${WORKSPACE}/"*)
-              export GOOGLE_APPLICATION_CREDENTIALS="/data/${CRED_ABS#${WORKSPACE}/}"
+              export GOOGLE_APPLICATION_CREDENTIALS="/data/${CRED_ABS#"${WORKSPACE}/"}"
               ;;
             *)
               DOCKER_EXTRA_MOUNTS+=(-v "${CRED_ABS}:/run/secrets/gcp-creds.json:ro")
@@ -259,7 +259,7 @@ runs:
           KEY_ABS="$(realpath "${SNOWFLAKE_PRIVATE_KEY_PATH}")"
           case "${KEY_ABS}" in
             "${WORKSPACE}/"*)
-              export SNOWFLAKE_PRIVATE_KEY_PATH="/data/${KEY_ABS#${WORKSPACE}/}"
+              export SNOWFLAKE_PRIVATE_KEY_PATH="/data/${KEY_ABS#"${WORKSPACE}/"}"
               ;;
             *)
               DOCKER_EXTRA_MOUNTS+=(-v "${KEY_ABS}:/run/secrets/snowflake.p8:ro")

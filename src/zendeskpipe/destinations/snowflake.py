@@ -230,10 +230,8 @@ class SnowflakeDestination:
                 '"STATE_JSON" VARCHAR NOT NULL, '
                 '"UPDATED_AT" TIMESTAMP_TZ)'
             )
-        try:
+        if callable(getattr(self.conn, "commit", None)):
             self.conn.commit()
-        except Exception:
-            pass
 
         self._staging_tables: dict[str, str] = {}
         self._schemas: dict[str, pa.Schema] = {}
@@ -275,10 +273,8 @@ class SnowflakeDestination:
                 'VALUES (S."SOURCE_KEY", S."STATE_JSON", S."UPDATED_AT")',
                 (payload,),
             )
-        try:
+        if callable(getattr(self.conn, "commit", None)):
             self.conn.commit()
-        except Exception:
-            pass
 
     def _ensure_table(self, table_fq: str, schema: pa.Schema, *, is_temp: bool = False) -> None:
         pk = TABLE_PRIMARY_KEYS.get(table_fq.split(".")[-1].lower())
@@ -328,10 +324,8 @@ class SnowflakeDestination:
     def ensure_empty_table(self, table_name: str, schema: pa.Schema) -> None:
         """Ensure an empty typed Snowflake table exists when a stream completes with no rows."""
         self._ensure_table(self._fq(table_name), schema, is_temp=False)
-        try:
+        if callable(getattr(self.conn, "commit", None)):
             self.conn.commit()
-        except Exception:
-            pass
 
     def write_chunk(self, table_name: str, rows: list[dict[str, Any]], schema: pa.Schema) -> None:
         if not rows:
@@ -397,13 +391,14 @@ class SnowflakeDestination:
         try:
             with self.conn.cursor() as cur:
                 cur.execute(merge_sql)
-            try:
+            if callable(getattr(self.conn, "commit", None)):
                 self.conn.commit()
+        finally:
+            try:
+                with self.conn.cursor() as cur:
+                    cur.execute(f"DROP TABLE IF EXISTS {stg_name}")
             except Exception:
                 pass
-        finally:
-            with self.conn.cursor() as cur:
-                cur.execute(f"DROP TABLE IF EXISTS {stg_name}")
             self._ensured_cols.pop(stg_name, None)
 
     def close(self) -> None:

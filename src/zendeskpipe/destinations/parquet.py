@@ -122,10 +122,20 @@ class ParquetDestination:
         base_schema = self._schemas.get(table_name)
         is_partitioned = self.partition_by_month and table_name in PARTITIONED_TABLES
 
-        # Clean up any legacy unpartitioned root stub when writing partitioned output.
+        # Guard legacy unpartitioned root file: delete only if 0-row stub, refuse to wipe data.
         if is_partitioned and any(pkey for pkey in table_dirty):
             root_stub = self._target_file(table_name, "")
             if root_stub.exists():
+                try:
+                    root_rows = pq.read_metadata(root_stub).num_rows
+                except Exception:
+                    root_rows = 0
+                if root_rows > 0:
+                    raise ValueError(
+                        f"Refusing to delete populated unpartitioned file '{root_stub}' "
+                        f"({root_rows:,} rows) when switching to --partition-by-month. "
+                        "Use a separate --output-dir or clear the table directory and run --full-refresh."
+                    )
                 try:
                     root_stub.unlink()
                 except OSError:

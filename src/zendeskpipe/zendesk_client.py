@@ -497,6 +497,8 @@ class ZendeskClient:
 
     def fetch_counts(self, *, days: int = 30) -> dict[str, int | None]:
         """Fast 4-call count snapshot for <10s audit."""
+        if days < 1 or days > 3650:
+            raise ValueError("--days must be between 1 and 3650.")
         since_date = (
             datetime.fromtimestamp(self._wall_clock(), tz=timezone.utc) - timedelta(days=days)
         ).strftime("%Y-%m-%d")
@@ -505,6 +507,8 @@ class ZendeskClient:
         def _read_count(path: str) -> int | None:
             try:
                 data, _ = self._request_json(f"{self.base_url}{path}")
+            except ZendeskAuthError:
+                raise
             except ZendeskAPIError:
                 return None
             raw = data.get("count")
@@ -752,19 +756,24 @@ class ZendeskClient:
         lookback_seconds: int = 7 * 86400,
         apply_lookback: bool = True,
         max_pages: int | None = None,
+        next_link: str | None = None,
     ) -> Iterator[IncrementalPage]:
         # start_time filters created_at only; apply 7-day lookback after completed runs
         # to catch late offered->good edits without livelocking incomplete/budget-stopped runs.
-        if start_time > 0 and apply_lookback:
-            effective_start = max(0, int(start_time) - lookback_seconds)
+        if next_link:
+            self._enforce_same_host(next_link)
+            url: str | None = next_link
         else:
-            effective_start = max(0, int(start_time))
-        params = {
-            "start_time": str(safe_start_time(effective_start, self._wall_clock())),
-            "page[size]": "100",
-            "sort": "created_at",
-        }
-        url: str | None = f"{self.base_url}/api/v2/satisfaction_ratings.json?{urlencode(params)}"
+            if start_time > 0 and apply_lookback:
+                effective_start = max(0, int(start_time) - lookback_seconds)
+            else:
+                effective_start = max(0, int(start_time))
+            params = {
+                "start_time": str(safe_start_time(effective_start, self._wall_clock())),
+                "page[size]": "100",
+                "sort": "created_at",
+            }
+            url = f"{self.base_url}/api/v2/satisfaction_ratings.json?{urlencode(params)}"
         pages = 0
         seen: set[str] = set()
         while url and url not in seen:
@@ -779,9 +788,10 @@ class ZendeskClient:
             meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
             links = data.get("links") if isinstance(data.get("links"), dict) else {}
             has_more = bool(meta.get("has_more"))
-            next_link = str(links["next"]) if links.get("next") else None
+            next_page_link = str(links["next"]) if links.get("next") else None
             hit_cap = max_pages is not None and pages >= max_pages
-            is_final = (not has_more) or (not next_link) or (next_link in seen) or hit_cap
+            is_final = (not has_more) or (not next_page_link) or (next_page_link in seen) or hit_cap
+            resume_after = next_page_link if (has_more and next_page_link and next_page_link not in seen) else None
             max_created: int | None = None
             for r in items:
                 ep = _parse_iso_to_epoch(r.get("created_at"))
@@ -789,6 +799,7 @@ class ZendeskClient:
                     max_created = ep
             yield IncrementalPage(
                 items=items,
+                after_cursor=resume_after,
                 end_time=max_created,
                 end_of_stream=not has_more,
                 is_final=is_final,
@@ -797,7 +808,7 @@ class ZendeskClient:
             )
             if is_final:
                 break
-            url = next_link
+            url = next_page_link
 
     def probe_endpoints(self, *, support_type_scope: str = "all") -> list[dict[str, Any]]:
         """Probe OAuth-protected endpoints individually for `zendeskpipe doctor`."""

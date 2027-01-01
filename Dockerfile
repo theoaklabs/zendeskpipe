@@ -17,7 +17,7 @@ COPY src ./src
 COPY sql ./sql
 
 RUN pip install --no-cache-dir ".[bigquery,snowflake]" \
-    && rm -rf /app/build \
+    && rm -rf /app/build /app/src/*.egg-info \
     && groupadd --system zendeskpipe \
     && useradd --system --gid zendeskpipe --create-home --shell /bin/sh zendeskpipe \
     && mkdir -p /data \

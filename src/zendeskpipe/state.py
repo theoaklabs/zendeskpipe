@@ -131,6 +131,7 @@ class SyncState:
         entry.pop("initial_start_epoch", None)
         entry.pop("initial_start_tier", None)
         entry.pop("initial_since_days", None)
+        entry.pop("checkpoint_tier", None)
         entry["updated_at"] = datetime.now(timezone.utc).isoformat()
 
 

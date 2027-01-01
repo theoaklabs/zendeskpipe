@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 import time
@@ -92,8 +93,10 @@ def _capped_page_limits(tier: str) -> dict[str, int]:
 
 class _BudgetTracker:
     def __init__(self, max_minutes: float | None) -> None:
+        if max_minutes is not None and (not math.isfinite(max_minutes) or max_minutes <= 0):
+            raise ValueError("max_runtime_minutes must be a finite number > 0.")
         self._start = time.monotonic()
-        self._max_seconds = (max_minutes * 60.0) if max_minutes else None
+        self._max_seconds = (max_minutes * 60.0) if max_minutes is not None else None
 
     def exceeded(self) -> bool:
         if self._max_seconds is None:
@@ -121,6 +124,20 @@ def _ensure_empty_table(dest: SyncDestination, table_name: str, schema: Any) -> 
         ensure_fn(table_name, schema)
 
 
+def _stream_has_checkpoint(st: Any) -> bool:
+    if not isinstance(st, dict):
+        return False
+    if st.get("after_cursor") or st.get("next_link"):
+        return True
+    wm = st.get("watermark_epoch")
+    if isinstance(wm, int) and not isinstance(wm, bool) and wm > 0:
+        return True
+    lb = st.get("lookback_cursor_epoch")
+    if isinstance(lb, int) and not isinstance(lb, bool):
+        return True
+    return False
+
+
 def run_sync(
     client: ZendeskClient,
     dest: SyncDestination,
@@ -136,6 +153,8 @@ def run_sync(
         raise ValueError(
             "--hash-user-pii requires a non-empty ZENDESKPIPE_PII_SALT environment variable."
         )
+    if config.since_days is not None and config.since_days < 1:
+        raise ValueError("--since-days must be >= 1.")
 
     effective_exclude_comments = config.exclude_comments or config.exclude_free_text
     subdomain = normalize_subdomain(client.subdomain)
@@ -186,14 +205,10 @@ def run_sync(
 
     source_entry = state.source_entry(source_key)
     persisted_start = source_entry.get("initial_start_epoch")
-    persisted_tier = source_entry.get("initial_start_tier")
+    persisted_tier = source_entry.get("checkpoint_tier") or source_entry.get("initial_start_tier")
     persisted_since_days = source_entry.get("initial_since_days")
     streams_map = source_entry.get("streams") if isinstance(source_entry.get("streams"), dict) else {}
-    has_active_checkpoints = any(
-        isinstance(st, dict)
-        and bool(st.get("after_cursor") or st.get("watermark_epoch") or st.get("lookback_cursor_epoch"))
-        for st in streams_map.values()
-    )
+    has_active_checkpoints = any(_stream_has_checkpoint(st) for st in streams_map.values())
 
     if not config.full_refresh and has_active_checkpoints:
         if persisted_tier == "free" and entitlements.tier != "free":
@@ -257,19 +272,25 @@ def run_sync(
             else 0
         )
 
-    def _finish_partial() -> SyncResult:
+    persist_since = (
+        persisted_since_days
+        if (can_reuse_persisted and has_persisted_since_int)
+        else effective_since_days
+    )
+
+    def _mark_sync_in_progress() -> None:
         if not truncated:
             source_entry["initial_start_epoch"] = default_start_epoch
             source_entry["initial_start_tier"] = entitlements.tier
-            persist_since = (
-                persisted_since_days
-                if (can_reuse_persisted and has_persisted_since_int)
-                else effective_since_days
-            )
+            source_entry["checkpoint_tier"] = entitlements.tier
             if persist_since is not None:
                 source_entry["initial_since_days"] = persist_since
             else:
                 source_entry.pop("initial_since_days", None)
+
+    def _finish_partial() -> SyncResult:
+        if not truncated:
+            _mark_sync_in_progress()
             dest.save_state(state)
         return SyncResult(
             exit_code=3,
@@ -287,6 +308,7 @@ def run_sync(
     counts: dict[str, int] = {}
     skipped: dict[str, str] = {}
     truncated = False
+    child_capped = False
     partial_runtime = False
 
     # 1. Catalog metadata (must run before tickets so explicit Arrow schemas avoid pa.null()).
@@ -408,6 +430,7 @@ def run_sync(
             completed=t_completed,
             rows_last_run=len(synced_ticket_ids) if track_ticket_ids else tickets_seen_count,
         )
+        _mark_sync_in_progress()
         dest.save_state(state)
 
     if partial_runtime or budget.exceeded():
@@ -456,6 +479,13 @@ def run_sync(
                 last_u_cursor = page.after_cursor
             if u_cap is not None and u_pages >= u_cap and not page.end_of_stream:
                 u_completed = False
+                if not truncated:
+                    child_capped = True
+                    print(
+                        f"[ZendeskPipe] Reached Free Sandbox page cap on 'users' ({u_cap} pages). "
+                        "Upgrade to a paid tier for full backfill.",
+                        file=sys.stderr,
+                    )
             if budget.exceeded() and not page.is_final:
                 partial_runtime = True
                 u_completed = False
@@ -471,6 +501,7 @@ def run_sync(
                 completed=u_completed,
                 rows_last_run=u_seen,
             )
+            _mark_sync_in_progress()
             dest.save_state(state)
     except ZendeskForbiddenError as exc:
         if u_pages > 0:
@@ -519,6 +550,13 @@ def run_sync(
                 o_high = max(o_high or 0, page.end_time)
             if o_cap is not None and o_pages >= o_cap and not page.end_of_stream:
                 o_completed = False
+                if not truncated:
+                    child_capped = True
+                    print(
+                        f"[ZendeskPipe] Reached Free Sandbox page cap on 'organizations' ({o_cap} pages). "
+                        "Upgrade to a paid tier for full backfill.",
+                        file=sys.stderr,
+                    )
             if budget.exceeded() and not page.is_final:
                 partial_runtime = True
                 o_completed = False
@@ -534,6 +572,7 @@ def run_sync(
                 completed=o_completed,
                 rows_last_run=o_seen,
             )
+            _mark_sync_in_progress()
             dest.save_state(state)
     except ZendeskForbiddenError as exc:
         if o_pages > 0:
@@ -580,6 +619,13 @@ def run_sync(
                 tme_high = max(tme_high or 0, page.end_time)
             if tme_cap is not None and tme_pages >= tme_cap and not page.end_of_stream:
                 tme_completed = False
+                if not truncated:
+                    child_capped = True
+                    print(
+                        f"[ZendeskPipe] Reached Free Sandbox page cap on 'ticket_metric_events' ({tme_cap} pages). "
+                        "Upgrade to a paid tier for full backfill.",
+                        file=sys.stderr,
+                    )
             if budget.exceeded() and not page.is_final:
                 partial_runtime = True
                 tme_completed = False
@@ -595,6 +641,7 @@ def run_sync(
                 completed=tme_completed,
                 rows_last_run=tme_seen,
             )
+            _mark_sync_in_progress()
             dest.save_state(state)
     except ZendeskForbiddenError as exc:
         if tme_pages > 0:
@@ -655,6 +702,13 @@ def run_sync(
                 te_high = max(te_high or 0, page.end_time)
             if te_cap is not None and te_pages >= te_cap and not page.end_of_stream:
                 te_completed = False
+                if not truncated:
+                    child_capped = True
+                    print(
+                        f"[ZendeskPipe] Reached Free Sandbox page cap on 'ticket_events' ({te_cap} pages). "
+                        "Upgrade to a paid tier for full backfill.",
+                        file=sys.stderr,
+                    )
             if budget.exceeded() and not page.is_final:
                 partial_runtime = True
                 te_completed = False
@@ -674,6 +728,7 @@ def run_sync(
                 completed=te_completed,
                 rows_last_run=te_seen,
             )
+            _mark_sync_in_progress()
             dest.save_state(state)
     except ZendeskForbiddenError as exc:
         if te_pages > 0:
@@ -698,26 +753,37 @@ def run_sync(
     sr_state = state.get_stream(source_key, "satisfaction_ratings")
     sr_wm = 0 if config.full_refresh else int(sr_state.get("watermark_epoch") or 0)
     sr_lookback_cursor = None if config.full_refresh else sr_state.get("lookback_cursor_epoch")
+    sr_next_link = None if config.full_refresh else sr_state.get("next_link")
     sr_completed_prev = bool(sr_state.get("completed", True))
-    if not sr_completed_prev and isinstance(sr_lookback_cursor, int) and not isinstance(sr_lookback_cursor, bool):
-        sr_start = sr_lookback_cursor
+    sr_resume_link = (
+        sr_next_link
+        if (not sr_completed_prev and isinstance(sr_next_link, str) and sr_next_link)
+        else None
+    )
+    has_sr_lb_int = isinstance(sr_lookback_cursor, int) and not isinstance(sr_lookback_cursor, bool)
+    if not sr_completed_prev and (sr_resume_link or has_sr_lb_int):
+        sr_start = int(sr_lookback_cursor) if has_sr_lb_int else (sr_wm if sr_wm > 0 else default_start_epoch)
         sr_apply_lookback = False
     else:
         sr_start = sr_wm if sr_wm > 0 else default_start_epoch
-        sr_apply_lookback = sr_completed_prev
+        sr_apply_lookback = sr_wm > 0 and sr_completed_prev
     sr_schema = build_table_schema("satisfaction_ratings")
     sr_buf: list[dict[str, Any]] = []
     sr_seen = 0
     sr_high: int | None = None
+    sr_next_link_out: str | None = None
     sr_completed = True
     sr_cap = page_caps.get("satisfaction_ratings")
     sr_pages = 0
     try:
-        for page in client.iter_satisfaction_ratings(
-            start_time=sr_start,
-            apply_lookback=sr_apply_lookback,
-            max_pages=sr_cap,
-        ):
+        sr_kwargs: dict[str, Any] = {
+            "start_time": sr_start,
+            "apply_lookback": sr_apply_lookback,
+            "max_pages": sr_cap,
+        }
+        if sr_resume_link:
+            sr_kwargs["next_link"] = sr_resume_link
+        for page in client.iter_satisfaction_ratings(**sr_kwargs):
             sr_pages += 1
             for raw_sr in page.items:
                 row = transform_satisfaction_rating(
@@ -733,8 +799,16 @@ def run_sync(
                     _flush_buffer(dest, "satisfaction_ratings", sr_buf, sr_schema, counts)
             if page.end_time is not None:
                 sr_high = max(sr_high or 0, page.end_time)
+            sr_next_link_out = page.after_cursor or None
             if sr_cap is not None and sr_pages >= sr_cap and not page.end_of_stream:
                 sr_completed = False
+                if not truncated:
+                    child_capped = True
+                    print(
+                        f"[ZendeskPipe] Reached Free Sandbox page cap on 'satisfaction_ratings' ({sr_cap} pages). "
+                        "Upgrade to a paid tier for full backfill.",
+                        file=sys.stderr,
+                    )
             if budget.exceeded() and not page.is_final:
                 partial_runtime = True
                 sr_completed = False
@@ -754,15 +828,22 @@ def run_sync(
             sr_entry = state.get_stream(source_key, "satisfaction_ratings")
             if sr_completed:
                 sr_entry.pop("lookback_cursor_epoch", None)
-            elif sr_high is not None:
-                sr_entry["lookback_cursor_epoch"] = int(sr_high)
+                sr_entry.pop("next_link", None)
             else:
-                eff_sr_start = (
-                    max(0, int(sr_start) - 7 * 86400)
-                    if (sr_apply_lookback and sr_start > 0)
-                    else max(0, int(sr_start))
-                )
-                sr_entry["lookback_cursor_epoch"] = eff_sr_start
+                if sr_next_link_out:
+                    sr_entry["next_link"] = sr_next_link_out
+                else:
+                    sr_entry.pop("next_link", None)
+                if sr_high is not None:
+                    sr_entry["lookback_cursor_epoch"] = int(sr_high)
+                else:
+                    eff_sr_start = (
+                        max(0, int(sr_start) - 7 * 86400)
+                        if (sr_apply_lookback and sr_start > 0)
+                        else max(0, int(sr_start))
+                    )
+                    sr_entry["lookback_cursor_epoch"] = eff_sr_start
+            _mark_sync_in_progress()
             dest.save_state(state)
     except ZendeskForbiddenError as exc:
         if sr_pages > 0:
@@ -779,11 +860,19 @@ def run_sync(
     if partial_runtime:
         return _finish_partial()
 
-    # Clear initial_start_epoch on non-partial completion (including Free Sandbox truncated runs
-    # so upgrading to a paid tier never inherits the 30-day Free Sandbox window).
+    if child_capped:
+        truncated = True
+
+    # Clear initial_start_epoch on non-partial completion while keeping checkpoint_tier
+    # so upgrading from a completed/truncated Free Sandbox run to a paid tier resets cleanly.
     source_entry.pop("initial_start_epoch", None)
     source_entry.pop("initial_start_tier", None)
     source_entry.pop("initial_since_days", None)
+    final_streams = source_entry.get("streams") if isinstance(source_entry.get("streams"), dict) else {}
+    if any(_stream_has_checkpoint(st) for st in final_streams.values()):
+        source_entry["checkpoint_tier"] = entitlements.tier
+    else:
+        source_entry.pop("checkpoint_tier", None)
 
     # Persist final state (including field_column_map & licensed_subdomains).
     dest.save_state(state)

@@ -90,12 +90,30 @@ def validate_subdomain(raw: str | None) -> str:
     return norm
 
 
-def _b64url_decode(segment: str) -> bytes:
+_B64URL_RE = re.compile(r"^[A-Za-z0-9_-]+={0,2}$")
+
+
+def _b64_decode_pubkey(segment: str) -> bytes:
     padding = "=" * (-len(segment) % 4)
     try:
         return base64.urlsafe_b64decode(segment + padding)
     except Exception as exc:
+        raise LicenseError("Invalid Ed25519 public key encoding.") from exc
+
+
+def _b64url_decode(segment: str) -> bytes:
+    if not segment or not _B64URL_RE.match(segment) or len(segment) % 4 == 1:
+        raise LicenseError("Invalid base64url encoding in license key.")
+    if "=" in segment and len(segment) % 4 != 0:
+        raise LicenseError("Invalid base64url encoding in license key.")
+    padding = "=" * (-len(segment) % 4)
+    try:
+        decoded = base64.urlsafe_b64decode(segment + padding)
+    except Exception as exc:
         raise LicenseError("Invalid base64url encoding in license key.") from exc
+    if base64.urlsafe_b64encode(decoded).decode("ascii").rstrip("=") != segment.rstrip("="):
+        raise LicenseError("Invalid base64url encoding in license key.")
+    return decoded
 
 
 def verify_license_key(
@@ -123,7 +141,7 @@ def verify_license_key(
         raise LicenseError("Invalid license key format. Expected ZP1.<payload>.<signature>.")
 
     _, payload_b64, sig_b64 = parts
-    pub_raw = _b64url_decode(public_key_b64)
+    pub_raw = _b64_decode_pubkey(public_key_b64)
     if len(pub_raw) != 32:
         raise LicenseError("Invalid Ed25519 public key length.")
     public_key = Ed25519PublicKey.from_public_bytes(pub_raw)
@@ -178,10 +196,10 @@ def verify_license_key(
 
     if bound_tuple and subdomain:
         actual = normalize_subdomain(subdomain)
-        if actual and actual not in bound_tuple:
+        if not actual or actual not in bound_tuple:
             allowed = ", ".join(bound_tuple)
             raise LicenseError(
-                f"License key is scoped to subdomain(s) [{allowed}], not '{actual}'."
+                f"License key is scoped to subdomain(s) [{allowed}], not '{actual or subdomain}'."
             )
 
     cfg = TIER_MATRIX[tier]
@@ -194,7 +212,8 @@ def verify_license_key(
         max_subs = cfg["max_subdomains"]  # type: ignore[assignment]
 
     days_left = max(0, int((expires_dt - check_now).total_seconds() // 86400))
-    fp = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:16]
+    canonical_key = f"{payload_b64.rstrip('=')}.{sig_b64.rstrip('=')}"
+    fp = hashlib.sha256(canonical_key.encode("ascii")).hexdigest()[:16]
 
     return LicenseEntitlements(
         tier=tier,
